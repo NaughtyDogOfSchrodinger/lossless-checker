@@ -1,17 +1,27 @@
 //! Report aggregation: human-readable text report and machine-readable JSON.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::fmt::Write as _;
+use std::path::Path;
 
 use serde::Serialize;
 
+use crate::check::{Outcome, State};
+use crate::decode::TrackInfo;
 use crate::i18n::Lang;
-use crate::verdict::{Analysis, Verdict};
+use crate::verdict::Verdict;
 
-/// One file's outcome: either an analysis or a decode error (errors are surfaced, never dropped).
-pub struct Outcome {
-    pub path: PathBuf,
-    pub result: Result<Analysis, String>,
+#[derive(Serialize)]
+pub struct TraversalError {
+    pub path: String,
+    pub error: String,
+}
+
+impl TraversalError {
+    pub fn new(root: &Path, path: &Path, error: std::io::Error) -> Self {
+        let path = if root == path { ".".into() } else { rel_display(root, path) };
+        Self { path, error: error.to_string() }
+    }
 }
 
 /// First path component below `root` — the "album" bucket for aggregation. Files directly
@@ -36,44 +46,96 @@ fn rel_display(root: &Path, path: &Path) -> String {
         .into_owned()
 }
 
-/// True for verdicts that belong on the flagged list (anything not Clean).
-fn is_flagged(v: Verdict) -> bool {
-    !matches!(v, Verdict::Clean)
+/// The same machine codes and frame counts are visible in both text modes.
+fn status_line(o: &Outcome, lang: Lang) -> String {
+    let mut line = format!(
+        "{}: {}  {}: {}  {}: {}",
+        lang.pick("状态", "Status"), o.state.status(),
+        lang.pick("原因", "Reason"), o.state.reason().unwrap_or("-"),
+        lang.pick("有效帧数", "Valid frames"), o.info.valid_frames,
+    );
+    if let Some(detail) = o.state.error() {
+        let _ = write!(line, "  {detail}");
+    }
+    line
+}
+
+pub fn build_single_report(o: &Outcome, lang: Lang) -> String {
+    let mut s = String::new();
+    let _ = writeln!(s, "{}: {}", lang.pick("文件", "File"), o.path.display());
+    if let Some(label) = &o.info.format_label {
+        let _ = writeln!(s, "{}: {label}", lang.pick("格式", "Format"));
+    }
+    if let Some(rate) = o.info.sample_rate {
+        let _ = writeln!(s, "{}: {rate} Hz", lang.pick("采样率", "Sample rate"));
+    }
+    let _ = writeln!(s, "{}", status_line(o, lang));
+    let State::Ok { verdict, features, nyquist } = &o.state else {
+        if o.path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            e.eq_ignore_ascii_case("dsf") || e.eq_ignore_ascii_case("dff")
+        }) {
+            let _ = writeln!(s, "{}", lang.pick("DSD 文件请用 check-dsd 分析。", "Use check-dsd for DSD files."));
+        }
+        return s;
+    };
+    let _ = writeln!(s, "{}: {nyquist:.0} Hz", lang.pick("奈奎斯特频率", "Nyquist frequency"));
+    let _ = writeln!(
+        s, "{}: {:.0} Hz ({:.1}% of Nyquist)",
+        lang.pick("估计高频截止", "Estimated HF cutoff"),
+        features.cutoff_hz,
+        features.cutoff_hz / nyquist * 100.0
+    );
+    if let Some(db) = features.hires_ext_db {
+        let _ = writeln!(
+            s, "{}: {db:.1} dB ({})",
+            lang.pick("高频延伸(>26kHz)", "HF extension (>26kHz)"),
+            lang.pick("相对频谱峰值，越低代表高频越空", "relative to spectral peak, lower = emptier highs")
+        );
+    }
+    if features.holes.is_empty() {
+        let _ = writeln!(s, "{}", lang.pick("频谱空洞: 无明显空洞", "Spectral holes: none significant"));
+    } else {
+        let _ = writeln!(
+            s, "{}: {} {}",
+            lang.pick("频谱空洞", "Spectral holes"),
+            features.holes.len(),
+            lang.pick("处（仅供参考，不影响判定）", "(informational only, does not affect the verdict)")
+        );
+        for h in &features.holes {
+            let _ = writeln!(s, "  - {:.0}-{:.0} Hz ({} {:.0} dB)",
+                h.low_hz, h.high_hz, lang.pick("深约", "depth ~"), h.depth_db);
+        }
+    }
+    let _ = writeln!(s, "\n{}: {}\n", lang.pick("判断", "Verdict"), verdict.sentence(lang));
+    let _ = writeln!(s, "{}", lang.pick(
+        "古典乐、人声、老录音本身高频能量就少，可能误报。建议用 Spek 复核可疑文件。",
+        "Classical, vocal and old recordings may have little HF energy. Verify suspects with Spek."
+    ));
+    s
 }
 
 /// Build the human-readable text report.
-pub fn build_text_report(root: &Path, outcomes: &[Outcome], lang: Lang) -> String {
-    use std::fmt::Write as _;
-
-    let mut clean = 0usize;
-    let mut narrowed = 0usize;
-    let mut suspect = 0usize;
-    let mut upsampled = 0usize;
-    let mut errors: Vec<(&PathBuf, &str)> = Vec::new();
-    // (cutoff, verdict, path) for every flagged track.
-    let mut flagged: Vec<(f32, Verdict, &PathBuf)> = Vec::new();
+pub fn build_text_report(
+    root: &Path,
+    outcomes: &[Outcome],
+    traversal: &[TraversalError],
+    lang: Lang,
+) -> String {
+    let Summary { clean, narrowed, suspect, upsampled, known_lossy, inconclusive, partial, error } = summarize(outcomes);
+    let mut flagged = Vec::new();
     // album -> [bad_count (suspect + upsampled), narrowed_count]
     let mut albums: HashMap<String, [usize; 2]> = HashMap::new();
 
     for o in outcomes {
-        match &o.result {
-            Ok(a) => {
-                match a.verdict {
-                    Verdict::Clean => clean += 1,
-                    Verdict::Narrowed => narrowed += 1,
-                    Verdict::Suspect => suspect += 1,
-                    Verdict::Upsampled => upsampled += 1,
-                }
-                if is_flagged(a.verdict) {
-                    flagged.push((a.cutoff_hz, a.verdict, &o.path));
-                    let slot = albums.entry(album_of(root, &o.path, lang)).or_insert([0, 0]);
-                    match a.verdict {
-                        Verdict::Narrowed => slot[1] += 1,
-                        _ => slot[0] += 1, // suspect + upsampled
-                    }
+        if let State::Ok { verdict, features, .. } = &o.state {
+            if *verdict != Verdict::Clean {
+                flagged.push((features.cutoff_hz, *verdict, o));
+                let slot = albums.entry(album_of(root, &o.path, lang)).or_default();
+                match verdict {
+                    Verdict::Narrowed => slot[1] += 1,
+                    _ => slot[0] += 1,
                 }
             }
-            Err(e) => errors.push((&o.path, e)),
         }
     }
 
@@ -106,7 +168,10 @@ pub fn build_text_report(root: &Path, outcomes: &[Outcome], lang: Lang) -> Strin
         let width = if lang == Lang::Zh { 24 } else { 31 } + usize::from(verdict == Verdict::Narrowed);
         let _ = writeln!(s, "  {label:<width$}  {count}");
     }
-    let _ = writeln!(s, "  {}  {}", lang.pick("✖  解码失败                 ", "✖  Decode failed               "), errors.len());
+    let _ = writeln!(s, "  {}  {known_lossy}", lang.pick("已知有损编码", "Known lossy codec"));
+    let _ = writeln!(s, "  {}  {inconclusive}", lang.pick("证据不足", "Inconclusive"));
+    let _ = writeln!(s, "  {}  {partial}", lang.pick("解码不完整", "Partial decode"));
+    let _ = writeln!(s, "  {}  {error}", lang.pick("解码失败", "Decode failed"));
     let _ = writeln!(s);
     let _ = writeln!(
         s,
@@ -139,121 +204,133 @@ pub fn build_text_report(root: &Path, outcomes: &[Outcome], lang: Lang) -> Strin
     if flagged.is_empty() {
         let _ = writeln!(s, "  {}", lang.pick("（无）", "(none)"));
     }
-    for (cutoff, verdict, path) in &flagged {
-        let _ = writeln!(
-            s,
-            "  {:>6.0} Hz  {}  {}",
-            cutoff,
-            verdict.icon(),
-            rel_display(root, path)
-        );
+    for (cutoff, verdict, o) in flagged {
+        let _ = writeln!(s, "  {cutoff:>6.0} Hz  {}  {}  {}",
+            verdict.icon(), rel_display(root, &o.path), status_line(o, lang));
     }
-
-    if !errors.is_empty() {
-        let _ = writeln!(s);
-        let _ = writeln!(s, "== {} ==", lang.pick("解码失败（未参与判定，需人工检查）", "Decode failures (not classified; check manually)"));
-        for (path, err) in &errors {
-            let _ = writeln!(s, "  ✖  {}  — {}", rel_display(root, path), err);
+    if clean > 0 {
+        let _ = writeln!(s, "\n== {} ==", lang.pick("未发现异常", "No anomalies detected"));
+        for o in outcomes {
+            if let State::Ok { verdict: Verdict::Clean, features, .. } = &o.state {
+                let _ = writeln!(s, "  {:>6.0} Hz  ✅  {}  {}",
+                    features.cutoff_hz, rel_display(root, &o.path), status_line(o, lang));
+            }
         }
     }
-
+    if known_lossy + inconclusive + partial + error > 0 {
+        let _ = writeln!(s, "\n== {} ==", lang.pick("未参与来源判定", "Excluded from source analysis"));
+        for o in outcomes {
+            if !matches!(o.state, State::Ok { .. }) {
+                let _ = writeln!(s, "  {}  {}  {}", rel_display(root, &o.path),
+                    o.info.format_label.as_deref().unwrap_or("-"), status_line(o, lang));
+            }
+        }
+    }
+    if !traversal.is_empty() {
+        let _ = writeln!(s, "\n== {} ==", lang.pick("遍历失败", "Traversal errors"));
+        for e in traversal {
+            let _ = writeln!(s, "  {}  {}", e.path, e.error);
+        }
+    }
     s
 }
 
-/// JSON shapes (serialized with serde — handles paths containing CJK/quotes correctly).
-#[derive(Serialize)]
-struct SummaryJson {
+#[derive(Serialize, Default)]
+struct Summary {
     clean: usize,
     narrowed: usize,
     suspect: usize,
     upsampled: usize,
+    known_lossy: usize,
+    inconclusive: usize,
+    partial: usize,
     error: usize,
 }
 
-#[derive(Serialize)]
-struct ResultJson {
-    path: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    format_label: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    sample_rate: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cutoff_hz: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ratio: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    hires_ext_db: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    holes: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    verdict: Option<Verdict>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-}
-
-#[derive(Serialize)]
-pub struct ReportJson {
-    root: String,
-    scanned: usize,
-    summary: SummaryJson,
-    results: Vec<ResultJson>,
-}
-
-/// Build the JSON report structure.
-pub fn build_json(root: &Path, outcomes: &[Outcome]) -> ReportJson {
-    let mut summary = SummaryJson {
-        clean: 0,
-        narrowed: 0,
-        suspect: 0,
-        upsampled: 0,
-        error: 0,
-    };
-    let mut results = Vec::with_capacity(outcomes.len());
-
+fn summarize(outcomes: &[Outcome]) -> Summary {
+    let mut counts = Summary::default();
     for o in outcomes {
-        let path = rel_display(root, &o.path);
-        match &o.result {
-            Ok(a) => {
-                match a.verdict {
-                    Verdict::Clean => summary.clean += 1,
-                    Verdict::Narrowed => summary.narrowed += 1,
-                    Verdict::Suspect => summary.suspect += 1,
-                    Verdict::Upsampled => summary.upsampled += 1,
-                }
-                results.push(ResultJson {
-                    path,
-                    format_label: Some(a.format_label.clone()),
-                    sample_rate: Some(a.sample_rate),
-                    cutoff_hz: Some(a.cutoff_hz.round()),
-                    ratio: Some((a.ratio * 10000.0).round() / 10000.0),
-                    hires_ext_db: a.hires_ext_db.map(|db| (db * 10.0).round() / 10.0),
-                    holes: Some(a.hole_count),
-                    verdict: Some(a.verdict),
-                    error: None,
-                });
-            }
-            Err(e) => {
-                summary.error += 1;
-                results.push(ResultJson {
-                    path,
-                    format_label: None,
-                    sample_rate: None,
-                    cutoff_hz: None,
-                    ratio: None,
-                    hires_ext_db: None,
-                    holes: None,
-                    verdict: None,
-                    error: Some(e.clone()),
-                });
-            }
+        match o.state {
+            State::Ok { verdict, .. } => match verdict {
+                Verdict::Clean => counts.clean += 1,
+                Verdict::Narrowed => counts.narrowed += 1,
+                Verdict::Suspect => counts.suspect += 1,
+                Verdict::Upsampled => counts.upsampled += 1,
+            },
+            State::KnownLossy => counts.known_lossy += 1,
+            State::Inconclusive(_) => counts.inconclusive += 1,
+            State::Partial(_) => counts.partial += 1,
+            State::Error(_) => counts.error += 1,
         }
     }
+    counts
+}
 
+#[derive(Serialize)]
+struct AnalysisJson {
+    cutoff_hz: f32,
+    ratio: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hires_ext_db: Option<f32>,
+    holes: usize,
+    verdict: Verdict,
+}
+
+#[derive(Serialize)]
+struct ResultJson<'a> {
+    path: String,
+    status: &'static str,
+    reason: Option<&'static str>,
+    #[serde(flatten)]
+    info: &'a TrackInfo,
+    #[serde(flatten)]
+    analysis: Option<AnalysisJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+pub struct ReportJson<'a> {
+    schema_version: u32,
+    root: String,
+    scanned: usize,
+    summary: Summary,
+    results: Vec<ResultJson<'a>>,
+    traversal_errors: &'a [TraversalError],
+}
+
+pub fn build_json<'a>(
+    root: &Path,
+    outcomes: &'a [Outcome],
+    traversal: &'a [TraversalError],
+) -> ReportJson<'a> {
+    let results = outcomes.iter().map(|o| {
+        let analysis = match &o.state {
+            State::Ok { verdict, features, nyquist } => Some(AnalysisJson {
+                cutoff_hz: features.cutoff_hz.round(),
+                ratio: (features.cutoff_hz / nyquist * 10000.0).round() / 10000.0,
+                hires_ext_db: features.hires_ext_db.map(|db| (db * 10.0).round() / 10.0),
+                holes: features.holes.len(),
+                verdict: *verdict,
+            }),
+            _ => None,
+        };
+        ResultJson {
+            path: rel_display(root, &o.path),
+            status: o.state.status(),
+            reason: o.state.reason(),
+            info: &o.info,
+            analysis,
+            error: o.state.error(),
+        }
+    }).collect();
     ReportJson {
+        schema_version: 2,
         root: root.to_string_lossy().into_owned(),
         scanned: outcomes.len(),
-        summary,
+        summary: summarize(outcomes),
         results,
+        traversal_errors: traversal,
     }
 }
 

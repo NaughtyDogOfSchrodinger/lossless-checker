@@ -3,7 +3,7 @@
 use serde::Serialize;
 
 use crate::i18n::Lang;
-use crate::spectrum::SpectralFeatures;
+use crate::spectrum::{SpectralFeatures, FFT_SIZE};
 
 // CD-rate cutoffs in absolute Hz. Lossy encoders low-pass at a fixed Hz (independent of the
 // container sample rate), so an absolute threshold is correct; a fraction-of-Nyquist would
@@ -82,15 +82,17 @@ impl Verdict {
     }
 }
 
-/// Per-file analysis summary (no raw samples — just what the reports need).
-pub struct Analysis {
-    pub sample_rate: u32,
-    pub format_label: String,
-    pub cutoff_hz: f32,
-    pub ratio: f32,
-    pub hole_count: usize,
-    pub hires_ext_db: Option<f32>,
-    pub verdict: Verdict,
+/// The last retained FFT bin is one bin below Nyquist. Each detector
+/// must be able to observe its passing band before it can issue a verdict.
+pub fn check_band(sample_rate: u32) -> Result<(), &'static str> {
+    let last_bin = (FFT_SIZE / 2 - 1) as f32 * (sample_rate as f32 / FFT_SIZE as f32);
+    if sample_rate <= 48_000 && last_bin < CUTOFF_CLEAN {
+        Err("cutoff_band_unobservable")
+    } else if sample_rate > 48_000 && last_bin < HIRES_MIN_EXT {
+        Err("hires_band_unobservable")
+    } else {
+        Ok(())
+    }
 }
 
 /// Classify spectral features into a verdict, taking the declared sample rate into account.
