@@ -58,7 +58,11 @@ pub fn run_check_dsd(args: DsdCheckArgs) -> i32 {
     let mut files = Vec::new();
     for p in &args.paths {
         if p.is_dir() {
-            files.extend(crate::collect_audio_files(p, &exts));
+            let (found, errors) = crate::collect_audio_files(p, &exts);
+            files.extend(found);
+            for e in errors {
+                eprintln!("{}: {}: {}", lang.pick("遍历失败", "Traversal error"), p.join(e.path).display(), e.error);
+            }
         } else if p.is_file() && has_dsd_ext(p) {
             files.push(p.clone());
         } else {
@@ -577,7 +581,6 @@ mod tests {
     use super::*;
     use crate::dsd::judge::DsdFlag;
     use std::f32::consts::PI;
-    use std::io::Write as _;
 
     const SR: u32 = 2_822_400; // DSD64
     const BLOCK: u32 = 4096; // bytes/channel/group

@@ -8,7 +8,7 @@
 use realfft::RealFftPlanner;
 
 /// FFT window size. Frequency resolution = sample_rate / FFT_SIZE (~5-6 Hz/bin @44.1k).
-const FFT_SIZE: usize = 8192;
+pub const FFT_SIZE: usize = 8192;
 /// Moving-average window (in bins) applied to the power spectrum so isolated bins don't
 /// trip the detectors.
 const SMOOTH_WIN: usize = 9;
@@ -47,44 +47,40 @@ pub struct SpectrumOpts {
     pub threshold_mult: f64,
 }
 
-/// Analyze mono PCM and extract the spectral features.
-pub fn analyze(samples: &[f32], sample_rate: u32, opts: SpectrumOpts) -> SpectralFeatures {
-    let nyquist = sample_rate as f32 / 2.0;
-
-    // Too short to analyze meaningfully — report full-band and no anomalies.
+/// Only complete windows contribute evidence. A silent full window followed
+/// by a short non-silent tail is still uninformative for this detector.
+pub fn analyze(
+    samples: &[f32],
+    sample_rate: u32,
+    opts: SpectrumOpts,
+) -> Result<SpectralFeatures, &'static str> {
     if samples.len() < FFT_SIZE {
-        return SpectralFeatures {
-            cutoff_hz: nyquist,
-            holes: Vec::new(),
-            hires_ext_db: None,
-        };
+        return Err("too_short");
     }
-
-    let (energy, window_count) = avg_power_spectrum(samples);
-    if window_count == 0 {
-        return SpectralFeatures {
-            cutoff_hz: nyquist,
-            holes: Vec::new(),
-            hires_ext_db: None,
-        };
+    let nyquist = sample_rate as f32 / 2.0;
+    let energy = avg_power_spectrum(samples);
+    if energy.iter().any(|e| !e.is_finite()) {
+        return Err("invalid_spectrum");
     }
-
+    if energy.iter().all(|&e| e == 0.0) {
+        return Err("silence");
+    }
     let bin_hz = nyquist / (FFT_SIZE as f32 / 2.0);
     let smooth = smooth_spectrum(&energy);
 
-    let cutoff_hz = detect_cutoff(&energy, &smooth, bin_hz, nyquist, &opts);
+    let cutoff_hz = detect_cutoff(&energy, &smooth, bin_hz, &opts);
     let hires_ext_db = if sample_rate > 48_000 {
-        hires_extension_db(&smooth, bin_hz, nyquist)
+        Some(hires_extension_db(&smooth, bin_hz, nyquist).ok_or("hires_band_unobservable")?)
     } else {
         None
     };
     let holes = detect_holes(&smooth, bin_hz, cutoff_hz);
 
-    SpectralFeatures {
+    Ok(SpectralFeatures {
         cutoff_hz,
         holes,
         hires_ext_db,
-    }
+    })
 }
 
 /// Windowed FFT over the whole signal, accumulating an averaged power spectrum.
@@ -93,7 +89,7 @@ pub fn analyze(samples: &[f32], sample_rate: u32, opts: SpectrumOpts) -> Spectra
 /// intro and only bring in high-frequency content — cymbals, percussion — later. Sampling
 /// just the intro underestimates the cutoff and produces false positives. Throughput comes
 /// from parallelism across files instead.
-fn avg_power_spectrum(samples: &[f32]) -> (Vec<f64>, u64) {
+fn avg_power_spectrum(samples: &[f32]) -> Vec<f64> {
     let mut planner = RealFftPlanner::<f32>::new();
     let fft = planner.plan_fft_forward(FFT_SIZE);
     // Reusable scratch buffers: real-to-complex emits FFT_SIZE/2 + 1 bins.
@@ -128,7 +124,7 @@ fn avg_power_spectrum(samples: &[f32]) -> (Vec<f64>, u64) {
             *e /= window_count as f64;
         }
     }
-    (energy, window_count)
+    energy
 }
 
 /// 4-term Blackman-Harris window of length `n` (periodic form, divisor `n`).
@@ -177,16 +173,12 @@ fn detect_cutoff(
     energy: &[f64],
     smooth: &[f64],
     bin_hz: f32,
-    nyquist: f32,
     opts: &SpectrumOpts,
 ) -> f32 {
     let half = energy.len();
 
     if let Some(db) = opts.peak_db {
         let peak = smooth.iter().cloned().fold(0.0f64, f64::max);
-        if peak <= 0.0 {
-            return nyquist;
-        }
         let thresh = peak * 10f64.powf(-db / 10.0); // dB below peak, in power
         let mut cutoff_bin = 0usize;
         for i in (0..half).rev() {
@@ -344,7 +336,7 @@ mod tests {
             &samples,
             SR,
             SpectrumOpts { peak_db: Some(40.0), threshold_mult: 10.0 },
-        );
+        ).unwrap();
 
         let nyquist = SR as f32 / 2.0;
         assert!(feat.cutoff_hz < nyquist - 2_000.0, "cutoff not detected: {}", feat.cutoff_hz);
