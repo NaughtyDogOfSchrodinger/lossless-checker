@@ -1,127 +1,120 @@
 # Roadmap
 
-Planned mitigations for the [Limitations](./README.md#limitations). This is a contributor-facing
-reference, not a commitment — items are ordered by return on effort, and each one names the honest
-trade-off. The headline limitation is that the current verdict rides almost entirely on the
-**high-frequency cutoff cliff**, so any codec that doesn't leave a low, hard lowpass is invisible —
-and so is a cliff that was *deliberately forged*, e.g. by harmonic-regeneration / "air effect"
-processing that paints high frequencies back over the original lowpass. The robust answers to both
-are the frame-grid and transient detectors below, which read what lossy compression destroys rather
-than what it happens to leave behind.
+[Progress and tasks / 中文任务清单](https://github.com/NaughtyDogOfSchrodinger/lossless-checker/issues/1) · [Current limitations](./README.md#limitations)
 
-## P1 — Stereo-correlation / joint-stereo detector
+Can we find high-bitrate MP3, AAC and Opus transcodes without flagging more genuine recordings?
+A 320 kbps MP3 can retain energy near 20 kHz. A genuine acoustic recording may have little
+energy above 16 kHz. Moving one cutoff threshold trades one error for the other.
 
-**Targets:** the 320k MP3 and 256k+ AAC blind spot — files that pass the cutoff test today.
+We plan to measure traces of **prior lossy encoding** alongside the existing bandwidth check.
+Each of these questions needs its own result and evaluation.
 
-MP3 and AAC use joint/intensity stereo: above a crossover frequency they collapse L/R into a shared
-representation, driving the two channels to near-perfect correlation in the treble. Genuine stereo
-lossless keeps L/R **decorrelated** up high. Measure per-band L/R correlation (or mid/side energy
-ratio) above ~10 kHz; correlation pinned near 1.0 across a wide HF band is a strong lossy tell that
-survives even at 320k, where the cutoff cliff is gone.
+- **Compression history.** Does decoded PCM show evidence of a previous lossy encode?
+- **Sample-rate history.** Does a high-rate container show evidence of upsampling?
+- **DSD provenance.** Which noise-shaping and baseband features are present in the 1-bit stream?
 
-- **Enabler:** the stereo signal already exists at `src/decode.rs:108` (interleaved copy) and is only
-  collapsed at `src/decode.rs:123` (`mix_to_mono`). A second analysis path can tap it before the
-  downmix — no re-decode, the mono spectrum path stays unchanged.
-- **Effort:** medium. No new dependencies, no training data.
-- **Risk / guards:** mono and true-mono recordings have no stereo to analyze (skip them); mid/side-
-  mastered or heavily-panned material can read as correlated and needs a guard band.
-- **Honest limit:** does **not** catch Opus (more adaptive stereo coding), and is inapplicable to
-  mono sources.
+A CD source can be upsampled without a lossy encode. Noise shaping can be present after
+PCM-to-DSD conversion. A clean scan means we found no convincing artifact. It cannot certify
+the recording chain.
 
-## P1 — Per-album consensus scoring
+## Work sequence
 
-**Targets:** false positives on classical, acoustic, vocal, ambient, and old recordings.
+The table describes proposed work. The CLI and defaults in the [README](./README.md#usage)
+remain current. Research tasks can finish with a documented decision to drop a detector.
 
-Sparse-HF genres trip the cutoff heuristic on isolated tracks. The strongest real signal is already
-album-wide: a whole album sharing one low cutoff is far more telling than a single quiet track.
-Strengthen the existing "Albums ranked" aggregation in `src/report.rs` so a track is only escalated
-to 🚩 when a threshold share of its album shares the same low cutoff.
+| Priority | Task | Deliverable | Depends on |
+| --- | --- | --- | --- |
+| P0 | [#2 Benchmark](https://github.com/NaughtyDogOfSchrodinger/lossless-checker/issues/2) | Frozen baseline, paired test data and reproducible metrics | Start here |
+| P0 | [#3 Model comparison](https://github.com/NaughtyDogOfSchrodinger/lossless-checker/issues/3) | Independent evaluation of lossprint and a decision on integration | #2 for scoring |
+| P0 | [#4 Input checks](https://github.com/NaughtyDogOfSchrodinger/lossless-checker/issues/4) | Explicit handling of partial, uninformative and already lossy inputs | Independent |
+| P0 | [#10 Maintenance](https://github.com/NaughtyDogOfSchrodinger/lossless-checker/issues/10) | Output path protection, consistent cutoff labels and regression CI | Independent |
+| P1 | [#5 Channel analysis](https://github.com/NaughtyDogOfSchrodinger/lossless-checker/issues/5) | Bounded-memory, whole-track power spectra per channel | #4 for decoding |
+| P1 | [#6 Spectral features](https://github.com/NaughtyDogOfSchrodinger/lossless-checker/issues/6) | Short-time artifacts and a separate upsampling evaluation | #5 |
+| P1 | [#7 Quantization study](https://github.com/NaughtyDogOfSchrodinger/lossless-checker/issues/7) | AAC and MP3 prototypes, failure cases and runtime | #2 |
+| P1 | [#9 Album review](https://github.com/NaughtyDogOfSchrodinger/lossless-checker/issues/9) | Review order based on the share of comparable tracks | #4 |
+| P2 | [#8 Combined results](https://github.com/NaughtyDogOfSchrodinger/lossless-checker/issues/8) | Calibrated evidence, CLI modes and a release decision | Findings from #2–#7 |
 
-- **Effort:** low — pure heuristic refinement of existing aggregation.
-- **Risk:** low. Mostly an exercise in picking the consensus fraction.
+## First experiment
 
-## P2 — MDCT frame-grid / quantization-hole detection
+Freeze the [current classifier](https://github.com/NaughtyDogOfSchrodinger/lossless-checker/blob/29d1480b126a060c08f94f95594bcad7394e802d/src/verdict.rs#L78-L100)
+and compare it with [lossprint](https://github.com/maxdjohnson/lossprint) on the **same files**.
+Include files that pass the cutoff test. Preselecting only flagged tracks would hide precisely the
+misses we want to measure.
 
-**Targets:** high-bitrate MP3/AAC that survive both the cutoff and stereo tests.
+Start with the standalone CLI on local audio. Record the model version, threshold, window coverage,
+unsupported inputs, elapsed time and peak memory. Inspect disagreements between the model and the
+cutoff rule. Check the Rust toolchain, license, binary size and offline builds across our release
+targets before proposing a library dependency. The [model card](https://huggingface.co/maxdj/lossprint)
+provides a comparison point. Its results need independent replication here.
 
-Lossy codecs quantize on a fixed block grid (MP3: 576-sample granule; AAC: 1024/128-sample blocks),
-leaving periodic frame-boundary discontinuities and zeroed scalefactor bands. Detect via
-cepstrum/autocorrelation at the codec frame period, plus counting zeroed-band "stair-steps" in the
-power spectrum. This is the signal dedicated tools (Lossless Audio Checker, *fakin' the funk?*) lean
-on.
+### Test design
 
-- **Reuse:** overlaps the existing `detect_holes` (`src/spectrum.rs`), which already finds notches but
-  is report-only (never consulted by `classify`, see `src/verdict.rs:82`). This work could promote a
-  refined version of it into the verdict.
-- **Effort:** high — real DSP.
-- **Risk:** higher false positives; natural musical nulls and percussive transients mimic some of
-  these patterns, which is exactly why holes are report-only today.
-- **Why it matters beyond recall:** unlike the cutoff cliff, the frame grid is **hard to forge**. It
-  survives resampling, and it survives harmonic-regeneration / "air effect" processing that paints
-  high frequencies back above the original lowpass to fake a full-band spectrum. A forger can rebuild
-  the spectrum; rebuilding it *without* leaving the codec's block-grid imprint is much harder. This
-  is the structural fingerprint dedicated tools lean on for exactly that reason.
+- Pair verified masters with MP3 (128/192/256/320 kbps), AAC (128/256/320 kbps) and Opus
+  round trips. Include mono, stereo, quiet acoustic material, older masters and bright recordings.
+  Record the encoder, version, settings and processing chain. The existing library is useful for
+  observing distributions. Only verified sources count as ground truth.
+- Keep each album, master and all its derivatives in one partition. Use development data to
+  select thresholds and freeze them before scoring the blind set. Reserve fresh holdouts for
+  later iterations. Publish reproducible recipes and only audio we have rights to share.
+- Add controls for filtering alone, resampling alone, gain changes, EQ and regenerated highs.
+  Use generated signals for regression tests. Estimate music-library error rates on real music.
+- For ordinary PCM, compare strong transcode alerts with the baseline `suspect` verdict.
+  Report `narrowed` separately. Keep directly detected lossy codecs out of the round-trip score.
+  Count abstentions on valid transcodes as misses and disclose coverage and failures.
 
-## P2 — Transient / attack-integrity detector
+### Proposed criteria for a default change
 
-**Targets:** the adversarial case the cutoff test can't touch — files with no lowpass, or with a
-forged cliff (harmonic regeneration / "air effect"), where the spectrum looks full-band but the audio
-is still a lossy transcode underneath.
+Fix the high-bitrate groups and weights before testing. Report per-codec and per-bitrate counts,
+confusion matrices, abstention rates, paired differences and 95% intervals from resampling albums.
+These are proposed targets in **percentage points**, relative to the frozen baseline.
 
-Lossy codecs smear sharp transients — drum hits, plucks, percussive attacks — because the data needed
-to reconstruct a clean attack edge is exactly what quantization throws away. That damage is in the
-**time domain** and cannot be restored by adding high-frequency energy back: you can repaint the
-spectrum, but you can't recover attack precision that was already smeared. Measure transient
-sharpness / onset-edge integrity (e.g. attack rise-time distribution, pre-echo around onsets) and
-flag material whose transients are duller than genuine lossless.
+| Metric | Target change |
+| --- | --- |
+| High-bitrate transcode recall | At least +5 pp |
+| False alerts on genuine lossless tracks | At most +1 pp |
+| Recall on 128 kbps MP3 round trips | At least −1 pp |
 
-- **Effort:** high — real DSP, and needs a labelled corpus to set the threshold (the same
-  genuine-vs-round-trip set used for calibration can seed it).
-- **Risk:** false positives on genuinely soft material (pads, legato strings, ambient) that has few
-  sharp transients to begin with — needs a guard for low-transient-density tracks, and is best read
-  album-wide rather than per-track.
-- **Why it matters:** together with the frame-grid fingerprint, this is the part of the roadmap that
-  reads what lossy compression *destroys* rather than what it *leaves behind*, which is what makes it
-  robust against deliberate forgery rather than just lazy transcodes.
+If uncertainty is too wide to support the decision or a key subgroup regresses, keep the
+candidate optional. Publish the trade-offs and the sample gaps.
 
-## P3 — ML spectrogram classifier
+## Independent DSP work
 
-**Targets:** everything above, and the only realistic shot at Opus.
+**Preserve channel evidence.** [Waveform averaging](./src/decode.rs) can cancel a high-frequency
+component present in both channels with opposite polarity. Test a 1 kHz common tone plus a
+20.5 kHz tone with either polarity. Accumulate per-channel powers across decoder blocks and
+verify that changing block boundaries preserves results. Evaluate mid/side energy and correlation
+only where stereo evidence is informative. Natural mono and heavily panned mixes need controls.
 
-Train a CNN on (genuine, transcoded) spectrogram pairs. The training corpus already exists — the
-~2786 real FLAC plus round-trip 128k/320k fakes used for calibration. Highest accuracy of any
-approach here.
+**Measure local structure.** Extend [spectral analysis](./src/spectrum.rs) with transition width,
+slope, persistence of cutoff edges and the duration and area of low-energy regions. Compare each
+feature with natural roll-off and deliberate low-pass controls. For Hi-Res, test observable edges
+near 22.05, 24 and 48 kHz against the current 28 kHz and −70 dB rules. Include native high-rate,
+upsampled and transcoded-then-upsampled material. Ultrasonic noise alone cannot establish origin.
 
-- **Effort:** high. Adds a model artifact and inference path (a Rust ML crate or a Python sidecar),
-  departing from the current zero-dependency design — a deliberate architectural choice, not a
-  drop-in.
-- **Risk:** distribution drift across encoders/genres; needs a held-out eval set to stay honest.
-- **Honest limit:** even an ML model sits near the detectability floor for high-bitrate Opus.
+**Look for codec-specific traces.** Start with [AAC quantization residuals](https://aes.org/publications/elibrary/elibrary-page/?id=19892)
+across candidate frame offsets and window types. MP3 needs its own hybrid filter bank. Compare
+candidate frame periods with off-grid controls, musical rhythms and tones. Measure sensitivity to
+trimming, gain, resampling and high-frequency enhancement. Record when a trace disappears.
 
-## Data and engineering tasks
+## Reporting and rollout
 
-- **Hi-Res threshold calibration.** `HIRES_MIN_EXT` / `HIRES_EMPTY_DB` in `src/verdict.rs` ship as
-  reasoned defaults. Tuning them needs a labelled Hi-Res fixture set (genuine vs upsampled) — a data
-  problem, not an algorithm one.
-- **DSD `check-dsd` follow-ups.** DST-compressed DSD decompression (currently `Unsupported`);
-  per-sample-rate threshold calibration (DSD64/128/256); more labelled CD→DSD samples to calibrate
-  the `cd_wall` step detector; a confidence score beyond the binary Pass/Suspicious. Thresholds and
-  method live in [`docs/calibration.md`](docs/calibration.md). (DSD is now analyzed entirely
-  natively from the 1-bit stream — the old ffmpeg decode path has been removed.)
-- **DSD per-file FFT parallelism — done.** Each file's whole FFT frames are now transformed in
-  parallel across CPU cores (`src/dsd/welch.rs` worker pool + batched `accumulate`), bit-for-bit
-  identical to the old single-threaded sweep (~3.8× faster single-file). Frame *decimation* was
-  evaluated and rejected: subsampling perturbs the calibrated narrow-band detectors (`cd_wall` /
-  baseband cutoff at ~22 kHz) and drifts DSD128 slope. FFT work is O(total samples), so within-file
-  parallelism is the only lossless speedup left.
-- **Optional DSD→PCM decimation.** If a future feature needs DSD as PCM (e.g. to run the PCM
-  detectors on it), reuse the `src/dsd/` container readers plus a decimating low-pass to ~88.2 kHz —
-  still no external dependency.
+- Separate processing status and reason from the audio verdict. A truncated decode, silence,
+  insufficient samples or an unobservable frequency band can leave a question unanswered.
+  Distinguish AAC from ALAC in M4A. Keep stable machine keys and version the JSON format.
+- Protect input audio from report and CSV path collisions. Align PCM text with the existing
+  16.8 kHz boundary and keep DSD's 16.5 kHz rule separate.
+- Candidate modes are `fast` for DSP, `deep` for optional model scoring and `forensic` for
+  combined evidence. Explain conflicts, skipped analysis, coverage and estimated codec family.
+  Keep offline operation and the model-free build. Calibrate any reported probability.
+- Use album consensus to rank manual review. Separate sibling albums, specify multi-disc handling
+  and show matching, eligible and excluded track counts. Preserve each track's own result.
 
-## Known-unsolvable (be honest)
+## Further research
 
-High-bitrate **Opus**, and near-transparent **320k MP3/AAC**, may be genuinely indistinguishable from
-true lossless without the original file. These codecs are transparent by design. The roadmap above
-improves **recall on codecs that leave artifacts** — joint-stereo collapse, MDCT-grid imprints — it
-does **not** claim to close the transparent case. A ✅ from this tool means "no detected lossy
-artifact," never a guarantee of provenance.
+- Test onset sharpness and pre-echo only on tracks with enough attacks. Include legato and ambient
+  controls. Consider training a custom model if the comparison exposes repeatable gaps.
+- Keep [native DSD calibration](./docs/calibration.md) independent. Collect DSD64/128/256, DXD
+  and high-order CD-to-DSD references for slope and `cd_wall` evaluation. DST decoding and a
+  possible DSD-to-PCM analysis path remain separate follow-ups.
+- Preserve the [parallel DSD FFT](./src/dsd/welch.rs) across complete frames. Earlier frame
+  subsampling changed narrow-band measurements and slope estimates.
