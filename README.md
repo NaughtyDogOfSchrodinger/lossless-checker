@@ -156,6 +156,10 @@ Verdict: 🔼 Declared as Hi-Res, but real content stops at the ~CD band — lik
 cargo run --release -- check ~/Music --report scan.txt --json scan.json
 ```
 
+Use **distinct, new paths** for `--report`, `--json` and `export-spectrum` CSV files.
+An existing file or link, or two reports targeting the same path, causes a nonzero exit.
+Choose a fresh name for each run.
+
 The text report has a summary, an **album ranking** (by 🚩/🔼 count — a whole album cut at the same
 low frequency is the strongest signal of a lossy source), the full flagged list (🚩/🔼 then ⚠️,
 sorted by cutoff), and a **decode-failure list** (surfaced, never silently dropped):
