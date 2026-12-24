@@ -95,10 +95,17 @@ pub fn build_text_report(root: &Path, outcomes: &[Outcome], lang: Lang) -> Strin
     let _ = writeln!(s, "{}: {}", lang.pick("文件总数", "Total files"), outcomes.len());
     let _ = writeln!(s);
     let _ = writeln!(s, "== {} ==", lang.pick("汇总", "Summary"));
-    let _ = writeln!(s, "  {}  {clean}", lang.pick("✅ 像真无损 (≥19kHz)        ", "✅ Likely lossless (≥19kHz)    "));
-    let _ = writeln!(s, "  {}  {narrowed}", lang.pick("⚠️  高频收窄 (16.5-19kHz)    ", "⚠️  Narrowed HF (16.5-19kHz)    "));
-    let _ = writeln!(s, "  {}  {suspect}", lang.pick("🚩 高度可疑 (<16.5kHz)      ", "🚩 Highly suspect (<16.5kHz)   "));
-    let _ = writeln!(s, "  {}  {upsampled}", lang.pick("🔼 假 Hi-Res (上采样)        ", "🔼 Fake Hi-Res (upsampled)     "));
+    for (verdict, count) in [
+        (Verdict::Clean, clean),
+        (Verdict::Narrowed, narrowed),
+        (Verdict::Suspect, suspect),
+        (Verdict::Upsampled, upsampled),
+    ] {
+        let label = verdict.summary_label(lang);
+        // CJK characters occupy two columns. The warning icon includes a variation selector.
+        let width = if lang == Lang::Zh { 24 } else { 31 } + usize::from(verdict == Verdict::Narrowed);
+        let _ = writeln!(s, "  {label:<width$}  {count}");
+    }
     let _ = writeln!(s, "  {}  {}", lang.pick("✖  解码失败                 ", "✖  Decode failed               "), errors.len());
     let _ = writeln!(s);
     let _ = writeln!(
