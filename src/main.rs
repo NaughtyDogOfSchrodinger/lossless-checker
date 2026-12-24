@@ -82,7 +82,7 @@ struct CheckArgs {
     #[arg(long)]
     report: Option<PathBuf>,
 
-    /// Also write a JSON report to a new file (directory scan only)
+    /// Also write a JSON report to a new file
     #[arg(long)]
     json: Option<PathBuf>,
 

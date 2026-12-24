@@ -62,28 +62,49 @@ fn is_lossy(codec: CodecType) -> bool {
     )
 }
 
-// Symphonia 0.5 includes the eight-byte SSND header in AIFF n_frames.
-// Read the independent sample count from COMM, identified by magic even when
-// the file is renamed. Skip optional chunks without allocating their payloads.
-fn aiff_frames(file: &mut File) -> io::Result<Option<u64>> {
+#[derive(Clone, Copy)]
+enum FrameCount {
+    Decoder,
+    Aiff(u64),
+    Unknown,
+}
+
+// Symphonia 0.5 includes the eight-byte SSND header in AIFF n_frames
+// and treats the streaming WAV data-size sentinel as an actual byte count.
+// Check chunk headers by magic and skip payloads without allocating them.
+fn frame_count_source(file: &mut File) -> io::Result<FrameCount> {
     let mut header = [0; 12];
-    if file.read(&mut header)? != header.len()
-        || &header[..4] != b"FORM"
-        || !matches!(&header[8..], b"AIFF" | b"AIFC")
-    {
-        return Ok(None);
+    if file.read(&mut header)? != header.len() {
+        return Ok(FrameCount::Decoder);
     }
+    let wave = match (&header[..4], &header[8..]) {
+        (b"RIFF", b"WAVE") => true,
+        (b"FORM", b"AIFF" | b"AIFC") => false,
+        _ => return Ok(FrameCount::Decoder),
+    };
     loop {
         let mut chunk = [0; 8];
         file.read_exact(&mut chunk)?;
-        let size = i64::from(u32::from_be_bytes(chunk[4..].try_into().unwrap()));
-        if &chunk[..4] == b"COMM" && size >= 18 {
+        let bytes = chunk[4..].try_into().unwrap();
+        let size = if wave {
+            u32::from_le_bytes(bytes)
+        } else {
+            u32::from_be_bytes(bytes)
+        };
+        if wave && &chunk[..4] == b"data" {
+            return Ok(if size == u32::MAX {
+                FrameCount::Unknown
+            } else {
+                FrameCount::Decoder
+            });
+        }
+        if !wave && &chunk[..4] == b"COMM" && size >= 18 {
             let mut common = [0; 6];
             file.read_exact(&mut common)?;
-            return Ok(Some(u64::from(u32::from_be_bytes(
-                common[2..].try_into().unwrap(),
-            ))));
+            let count = u32::from_be_bytes(common[2..].try_into().unwrap());
+            return Ok(FrameCount::Aiff(count.into()));
         }
+        let size = i64::from(size);
         file.seek(SeekFrom::Current(size + size % 2))?;
     }
 }
@@ -91,7 +112,13 @@ fn aiff_frames(file: &mut File) -> io::Result<Option<u64>> {
 // RIFF data chunks, CAF packet tables, FLAC STREAMINFO and ALAC tracks can
 // declare sample counts. Other containers may give durations in unrelated ticks.
 // Never compare padded, delayed or estimated lossy durations to decoded PCM.
-fn expected_frames(params: &CodecParameters, rate: u32) -> Option<u64> {
+fn expected_frames(source: FrameCount, params: &CodecParameters, rate: Option<u32>) -> Option<u64> {
+    match source {
+        FrameCount::Unknown => return None,
+        FrameCount::Aiff(n) => return Some(n),
+        FrameCount::Decoder => {}
+    }
+    let rate = rate?;
     let base = params.time_base?;
     if base.numer != 1
         || base.denom != rate
@@ -105,7 +132,7 @@ fn expected_frames(params: &CodecParameters, rate: u32) -> Option<u64> {
 
 pub fn decode_audio(path: &Path, info: &mut TrackInfo) -> Result<Audio, DecodeError> {
     let mut file = File::open(path).map_err(|e| DecodeError::new("open_error", e))?;
-    let aiff = aiff_frames(&mut file).map_err(|e| DecodeError::new("read_error", e))?;
+    let source = frame_count_source(&mut file).map_err(|e| DecodeError::new("read_error", e))?;
     file.rewind()
         .map_err(|e| DecodeError::new("read_error", e))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
@@ -162,8 +189,7 @@ pub fn decode_audio(path: &Path, info: &mut TrackInfo) -> Result<Audio, DecodeEr
         )
         .map_err(|e| DecodeError::new("decoder_error", e))?;
 
-    let params = decoder.codec_params();
-    info.expected_frames = aiff.or_else(|| expected_frames(params, info.sample_rate?));
+    info.expected_frames = expected_frames(source, decoder.codec_params(), info.sample_rate);
     let mut samples = Vec::new();
     loop {
         let packet = match format.next_packet() {
@@ -201,15 +227,13 @@ pub fn decode_audio(path: &Path, info: &mut TrackInfo) -> Result<Audio, DecodeEr
         }
         info.valid_frames = samples.len() as u64;
     }
-    if let Some(count) = aiff {
+    if let FrameCount::Aiff(count) = source {
         // Trailing AIFF metadata can otherwise be returned as PCM.
         samples.truncate(count as usize);
         info.valid_frames = samples.len() as u64;
     }
     if info.expected_frames.is_none() {
-        info.expected_frames = info
-            .sample_rate
-            .and_then(|rate| expected_frames(decoder.codec_params(), rate));
+        info.expected_frames = expected_frames(source, decoder.codec_params(), info.sample_rate);
     }
     if let Some(n) = info.expected_frames {
         if n != info.valid_frames {

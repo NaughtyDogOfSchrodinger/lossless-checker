@@ -581,7 +581,6 @@ mod tests {
     use super::*;
     use crate::dsd::judge::DsdFlag;
     use std::f32::consts::PI;
-    use std::io::Write as _;
 
     const SR: u32 = 2_822_400; // DSD64
     const BLOCK: u32 = 4096; // bytes/channel/group

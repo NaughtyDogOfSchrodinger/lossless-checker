@@ -115,6 +115,25 @@ fn wav(rate: u32, frames: u32, silence: bool) -> Vec<u8> {
 }
 
 #[test]
+fn streaming_wav_unknown_length_is_not_a_declared_frame_count() {
+    let f = Fixtures::new("stream");
+    let mut bytes = wav(44_100, 44_100, false);
+    bytes[4..8].fill(0xff);
+    // A placeholder RIFF size alone must not disable a reliable data count.
+    fs::write(f.file("cut.wav"), &bytes[..44 + 22_050 * 4]).unwrap();
+    bytes[40..44].fill(0xff);
+    fs::write(f.file("stream.wav"), bytes).unwrap();
+
+    let data = f.assert_parity(&["cut.wav"]);
+    let stream = row(&data, "stream.wav");
+    assert_eq!(stream["status"], "ok");
+    assert_eq!(stream["valid_frames"], 44_100);
+    assert!(stream.get("expected_frames").is_none());
+    assert_eq!(row(&data, "cut.wav")["reason"], "length_mismatch");
+    assert_eq!(row(&data, "cut.wav")["expected_frames"], 44_100);
+}
+
+#[test]
 fn truncated_and_invalid_inputs_never_get_verdicts() {
     let f = Fixtures::new("truncated");
     let whole = wav(44_100, 88_200, false);
