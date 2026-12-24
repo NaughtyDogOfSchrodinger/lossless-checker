@@ -20,6 +20,7 @@
 mod decode;
 mod dsd;
 mod i18n;
+mod output;
 mod report;
 mod spectrum;
 mod verdict;
@@ -77,11 +78,11 @@ struct CheckArgs {
     #[arg(long, default_value_t = 10.0)]
     threshold: f64,
 
-    /// Write the text report to this file instead of stdout (directory scan only)
+    /// Write the text report to a new file instead of stdout (directory scan only)
     #[arg(long)]
     report: Option<PathBuf>,
 
-    /// Also write a JSON report to this file (directory scan only)
+    /// Also write a JSON report to a new file (directory scan only)
     #[arg(long)]
     json: Option<PathBuf>,
 
@@ -158,7 +159,7 @@ struct ExportSpectrumArgs {
     #[arg(long, default_value_t = 65536)]
     fft_size: usize,
 
-    /// CSV output path [default: <file>.spectrum.csv]
+    /// New CSV output path [default: <file>.spectrum.csv]
     #[arg(long, short = 'o')]
     output: Option<PathBuf>,
 
@@ -422,35 +423,38 @@ fn run_batch(cli: &CheckArgs) {
     // Deterministic ordering for the report regardless of thread completion order.
     outcomes.sort_by(|a, b| a.path.cmp(&b.path));
 
-    let text = build_text_report(&cli.path, &outcomes, lang);
-    match &cli.report {
-        Some(p) => match std::fs::write(p, &text) {
-            Ok(()) => eprintln!("{}: {}", lang.pick("文本报告已写入", "Text report written to"), p.display()),
-            Err(e) => {
-                eprintln!("{} ({}): {e}", lang.pick("写文本报告失败", "failed to write text report"), p.display());
-                exit(1);
-            }
-        },
-        None => print!("{text}"),
+    if let Err(e) = write_reports(cli, &outcomes) {
+        eprintln!("{}: {e}", lang.pick("写入报告失败，请使用不同的新文件名", "failed to write reports, use distinct new files"));
+        exit(1);
     }
+}
 
-    if let Some(p) = &cli.json {
-        let json = build_json(&cli.path, &outcomes);
-        let serialized = match serde_json::to_string_pretty(&json) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("{}: {e}", lang.pick("序列化 JSON 失败", "failed to serialize JSON"));
-                exit(1);
-            }
-        };
-        match std::fs::write(p, serialized) {
-            Ok(()) => eprintln!("{}: {}", lang.pick("JSON 报告已写入", "JSON report written to"), p.display()),
-            Err(e) => {
-                eprintln!("{} ({}): {e}", lang.pick("写 JSON 报告失败", "failed to write JSON report"), p.display());
-                exit(1);
-            }
-        }
+fn write_reports(cli: &CheckArgs, outcomes: &[Outcome]) -> io::Result<()> {
+    let mut outputs = output::OutputSet::default();
+    let text_file = cli.report.as_deref().map(|p| outputs.reserve(p)).transpose()?;
+    let json_file = cli.json.as_deref().map(|p| outputs.reserve(p)).transpose()?;
+
+    let lang = cli.lang;
+    let text = build_text_report(&cli.path, outcomes, lang);
+    if let Some(mut file) = text_file {
+        file.write_all(text.as_bytes())?;
     }
+    if let Some(file) = json_file {
+        let mut writer = io::BufWriter::new(file);
+        serde_json::to_writer_pretty(&mut writer, &build_json(&cli.path, outcomes))?;
+        writer.flush()?;
+    }
+    outputs.commit();
+
+    if let Some(p) = &cli.report {
+        eprintln!("{}: {}", lang.pick("文本报告已写入", "Text report written to"), p.display());
+    } else {
+        print!("{text}");
+    }
+    if let Some(p) = &cli.json {
+        eprintln!("{}: {}", lang.pick("JSON 报告已写入", "JSON report written to"), p.display());
+    }
+    Ok(())
 }
 
 /// Recursively collect files whose extension matches `exts`. Skips symlinked directories to avoid
