@@ -1,0 +1,22 @@
+{
+  "binary_sha256": "43697ac63d231ff9c617c3b9843349627204a7dc5b0686ae552e7d27adc35fc9",
+  "jobs": 1,
+  "hardware": "Apple M3 Pro, 12 cores, 18 GiB",
+  "system": "Darwin",
+  "arch": "arm64",
+  "manifest_sha256": "d9ac5f7e993b03e95db7b63d2faf3f1ead35d745d5cbf9ab7046317def21ac62",
+  "runs": [
+    {
+      "seconds": 1.939268207992427,
+      "audio_seconds": 2131.78,
+      "realtime": 1099.270328474505,
+      "peak_rss_bytes": 367476736
+    },
+    {
+      "seconds": 1.4009430419828277,
+      "audio_seconds": 2131.78,
+      "realtime": 1521.6749975664827,
+      "peak_rss_bytes": 365953024
+    }
+  ]
+}

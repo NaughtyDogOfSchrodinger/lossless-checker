@@ -16,3 +16,7 @@
 
 # Local development docs / design notes — kept out of the public repo
 /dev-docs
+
+# Local Python evaluation cache and generated data
+__pycache__/
+/benchmark/local/
