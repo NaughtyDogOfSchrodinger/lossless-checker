@@ -58,7 +58,11 @@ pub fn run_check_dsd(args: DsdCheckArgs) -> i32 {
     let mut files = Vec::new();
     for p in &args.paths {
         if p.is_dir() {
-            files.extend(crate::collect_audio_files(p, &exts));
+            let (found, errors) = crate::collect_audio_files(p, &exts);
+            files.extend(found);
+            for e in errors {
+                eprintln!("{}: {}: {}", lang.pick("遍历失败", "Traversal error"), p.join(e.path).display(), e.error);
+            }
         } else if p.is_file() && has_dsd_ext(p) {
             files.push(p.clone());
         } else {

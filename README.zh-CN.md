@@ -14,7 +14,7 @@
 
 ## 原理
 
-一切都基于解码后的 PCM 推断——容器声称的格式、码率、采样率一律不信。工具用
+工具先根据所选音轨的编码 ID 识别已知有损编码。对 PCM 和无损编码，工具用
 [symphonia](https://github.com/pdeljanov/Symphonia) 解码音频，对**整首歌**做分段
 加窗 FFT（[rustfft](https://github.com/ejmahler/RustFFT)，采用 Blackman-Harris 窗）、对功率谱取
 平均，再跑三个检测器。Blackman-Harris 窗的旁瓣极低（约 −92 dB），可避免低频能量泄漏上溢、掩盖有损
@@ -118,7 +118,7 @@ cargo run --release -- check "path/to/song.flac"
 文件: song.flac
 格式: FLAC
 采样率: 48000 Hz
-采样总数: 12582912
+状态: ok  原因: -  有效帧数: 12582912
 奈奎斯特频率: 24000 Hz
 估计高频截止: 20795 Hz (86.6% of Nyquist)
 频谱空洞: 无明显空洞
@@ -132,10 +132,10 @@ cargo run --release -- check "path/to/song.flac"
 文件: fake96.flac
 格式: FLAC
 采样率: 96000 Hz
-采样总数: 288000
+状态: ok  原因: -  有效帧数: 288000
 奈奎斯特频率: 48000 Hz
 估计高频截止: 24598 Hz (51.2% of Nyquist)
-高频延伸(>26kHz): -114.3 dB (相对频谱峰值；越低代表高频越空)
+高频延伸(>26kHz): -114.3 dB (相对频谱峰值，越低代表高频越空)
 频谱空洞: 无明显空洞
 
 判断: 🔼 声称为 Hi-Res，但真实内容止于 ~CD 频段，疑似上采样/有损转制的假 Hi-Res
@@ -150,8 +150,7 @@ cargo run --release -- check ~/Music --report scan.txt --json scan.json
 `--report`、`--json` 和 `export-spectrum` 的 CSV 输出都要使用**互不相同的新路径**。
 如果目标文件或链接已存在，或者两份报告指向同一路径，命令将以非零状态退出。再次运行时请换一个新文件名。
 
-文本报告含：汇总、**按专辑排行**（🚩/🔼 数量降序——整张专辑同档位低截止＝来源八成有损，这是最强
-信号）、完整可疑清单（🚩/🔼 在前、按截止频率升序），以及**解码失败清单**（显式列出，绝不静默跳过）：
+文本报告按 🚩/🔼 数量为专辑排序，依次列出可疑文件、未发现异常的文件、未参与来源判定的文件和遍历失败路径。每个文件都有处理状态。
 
 ```
 == 汇总 ==
@@ -159,32 +158,60 @@ cargo run --release -- check ~/Music --report scan.txt --json scan.json
   ⚠️ 高频收窄 [16.8, 19) kHz     515
   🚩 高度可疑 (<16.8 kHz)        185
   🔼 假 Hi-Res (上采样)          12
-  ✖  解码失败                   0
+  已知有损编码  1
+  证据不足  2
+  解码不完整  1
+  解码失败  0
 
 == 按专辑排行（🚩/🔼 数量降序） ==
   🚩/🔼 15  ⚠️  0  Some Artist - Debut Album (2006)
   ...
 
 == 可疑文件清单（🚩/🔼 在前，各按截止频率升序） ==
-   12672 Hz  🚩  Some Artist - Album/03. track.flac
-   24598 Hz  🔼  Some Artist - Hi-Res Album/01. track.flac
-   17800 Hz  ⚠️  Other Artist - Album/05. track.flac
+   12672 Hz  🚩  Some Artist - Album/03. track.flac  状态: ok  原因: -  有效帧数: 88200
+   24598 Hz  🔼  Some Artist - Hi-Res Album/01. track.flac  状态: ok  原因: -  有效帧数: 288000
+   17800 Hz  ⚠️  Other Artist - Album/05. track.flac  状态: ok  原因: -  有效帧数: 96000
    ...
 ```
 
-加 `--json` 还能得到机器可读的输出。Hi-Res 文件会额外带 `hires_ext_db`；每条结果都带
-`format_label` 和 `holes` 计数：
+### 处理状态与 JSON v2
+
+`check` 的单文件和批量模式都支持 `--json`、`--report`。单文件报告以文件所在目录为根目录。
+每个路径在 `summary` 中只计一次。只有 `status == "ok"` 的结果才有 `verdict` 和频谱指标，并可参与专辑排行。
+`clean` 表示未发现异常，无法证明录音原生无损。
+
+| 状态 | 含义 |
+| --- | --- |
+| `ok` | 解码完整且频谱证据可用，`reason` 为 null。 |
+| `inconclusive` | 少于 8,192 帧、完整窗口内静音、频谱无效或目标频带不可观测。采样率 ≤48 kHz 时最高 FFT 频点应达到 19 kHz，更高采样率时应达到 28 kHz。因此 32 和 50 kHz 输入都无法判定。 |
+| `known_lossy` | 当前音轨使用 AAC 等有损编码，跳过解码，`valid_frames` 为零。同为 M4A 容器的 ALAC 会进入 PCM 来源检测。 |
+| `partial` / `error` | 读取、解码或完整性检查失败。前者已解出部分帧，后者未解出有效帧。详见 `reason` 和 `error`。 |
+
+`valid_frames` 按每声道统计已解码的帧数，解码遇到首个坏包即停止。可获得可靠的采样帧数时会核对声明长度，
+AIFF 直接读取 COMM。缺少可靠长度时，提前到达文件末尾可能与正常结束无法区分。
+单文件 `partial` 或 `error` 在报告后以非零状态退出。批量模式在报告中保留单曲失败记录。
+遍历失败单独列入 `traversal_errors`，不计入 `scanned`，命令以非零状态退出。
+
+**从无版本号的报告迁移。** 先确认 `schema_version == 2`，再按 `status` 筛选后读取 `verdict`。
+只检查是否缺少 `error` 会把跳过的文件也算进去。下面用 jq 筛选普通 PCM 的强告警。
 
 ```json
 {
-  "root": "/Users/you/Music",
-  "scanned": 2786,
-  "summary": { "clean": 2469, "narrowed": 234, "suspect": 83, "upsampled": 12, "error": 0 },
+  "schema_version": 2,
+  "root": "/music",
+  "scanned": 3,
+  "summary": { "clean": 0, "narrowed": 0, "suspect": 1, "upsampled": 0, "known_lossy": 1, "inconclusive": 1, "partial": 0, "error": 0 },
   "results": [
-    { "path": "Album/track.flac", "format_label": "FLAC", "sample_rate": 44100, "cutoff_hz": 12672.0, "ratio": 0.5747, "holes": 0, "verdict": "suspect" },
-    { "path": "HiRes/track.flac", "format_label": "FLAC", "sample_rate": 96000, "cutoff_hz": 24598.0, "ratio": 0.5125, "hires_ext_db": -114.3, "holes": 0, "verdict": "upsampled" }
-  ]
+    { "path": "track.flac", "status": "ok", "reason": null, "format_label": "FLAC", "sample_rate": 44100, "valid_frames": 88200, "expected_frames": 88200, "cutoff_hz": 12672.0, "ratio": 0.5747, "holes": 0, "verdict": "suspect" },
+    { "path": "short.wav", "status": "inconclusive", "reason": "too_short", "format_label": "PCM_S16LE", "sample_rate": 44100, "valid_frames": 4096, "expected_frames": 4096 },
+    { "path": "song.m4a", "status": "known_lossy", "reason": "lossy_codec", "format_label": "AAC", "sample_rate": 44100, "valid_frames": 0 }
+  ],
+  "traversal_errors": []
 }
+```
+
+```bash
+jq -r 'select(.schema_version == 2) | .results[] | select(.status == "ok" and .verdict == "suspect") | .path' scan.json
 ```
 
 ### 参数
@@ -194,9 +221,9 @@ cargo run --release -- check ~/Music --report scan.txt --json scan.json
 | `--peak-db`    | `65`                    | 默认检测器的峰值相对阈值（低于频谱峰值多少 dB）。已校准，一般仅调试时覆盖。 |
 | `--noise-floor`| 关                      | 改用旧的底噪检测法（配合 `--threshold`），保留用于对比。 |
 | `--threshold`  | `10.0`                  | 底噪倍数——仅在 `--noise-floor` 时生效。 |
-| `--report`     | stdout                  | 把文本报告写到此文件（仅目录扫描）。 |
-| `--json`       | —                       | 额外把 JSON 报告写到此文件（仅目录扫描）。 |
-| `--ext`        | `flac,wav,m4a,aif,aiff,caf,alac` | 逗号分隔的扫描扩展名。只扫无损/PCM 容器——扫 mp3 等本身有损的格式没有意义,DSD 走 `check-dsd`。 |
+| `--report`     | stdout                  | 把文本报告写到此文件。 |
+| `--json`       | —                       | 额外把 JSON 报告写到此文件。 |
+| `--ext`        | `flac,wav,m4a,aif,aiff,caf,alac` | 目录扫描的扩展名过滤条件。按音轨识别编码。DSD 请用 `check-dsd`。 |
 | `--jobs`       | CPU 核数                | 并行线程数。 |
 | `--lang`       | `zh`                    | 日志与报告的语言：`zh`（中文，默认）或 `en`。JSON 报告不受影响。 |
 

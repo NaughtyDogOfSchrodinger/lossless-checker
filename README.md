@@ -15,8 +15,8 @@ whole library for a ranked report of the suspects.
 
 ## How it works
 
-Everything is derived from the decoded PCM — the container's claimed format, bitrate, and sample
-rate are never trusted. The tool decodes the audio (via
+The selected track’s codec ID identifies already lossy audio. For PCM and lossless codecs,
+the tool decodes the audio (via
 [symphonia](https://github.com/pdeljanov/Symphonia)), runs a
 Blackman-Harris-windowed FFT ([rustfft](https://github.com/ejmahler/RustFFT)) across the
 **whole track**, averages the power spectrum, and runs three detectors over it. The
@@ -126,7 +126,7 @@ cargo run --release -- check "path/to/song.flac" --lang en
 File: song.flac
 Format: FLAC
 Sample rate: 48000 Hz
-Total samples: 12582912
+Status: ok  Reason: -  Valid frames: 12582912
 Nyquist frequency: 24000 Hz
 Estimated HF cutoff: 20795 Hz (86.6% of Nyquist)
 Spectral holes: none significant
@@ -141,10 +141,10 @@ A declared Hi-Res file that is really upsampled shows an extra `HF extension` li
 File: fake96.flac
 Format: FLAC
 Sample rate: 96000 Hz
-Total samples: 288000
+Status: ok  Reason: -  Valid frames: 288000
 Nyquist frequency: 48000 Hz
 Estimated HF cutoff: 24598 Hz (51.2% of Nyquist)
-HF extension (>26kHz): -114.3 dB (relative to spectral peak; lower = emptier highs)
+HF extension (>26kHz): -114.3 dB (relative to spectral peak, lower = emptier highs)
 Spectral holes: none significant
 
 Verdict: 🔼 Declared as Hi-Res, but real content stops at the ~CD band — likely upsampled / lossy-sourced fake Hi-Res
@@ -160,9 +160,8 @@ Use **distinct, new paths** for `--report`, `--json` and `export-spectrum` CSV f
 An existing file or link, or two reports targeting the same path, causes a nonzero exit.
 Choose a fresh name for each run.
 
-The text report has a summary, an **album ranking** (by 🚩/🔼 count — a whole album cut at the same
-low frequency is the strongest signal of a lossy source), the full flagged list (🚩/🔼 then ⚠️,
-sorted by cutoff), and a **decode-failure list** (surfaced, never silently dropped):
+The text report ranks albums by 🚩/🔼 count. It lists flagged tracks first, followed by
+clean tracks, excluded files and traversal errors. Each file has a processing status.
 
 ```
 == Summary ==
@@ -170,32 +169,63 @@ sorted by cutoff), and a **decode-failure list** (surfaced, never silently dropp
   ⚠️ Narrowed HF [16.8, 19) kHz     515
   🚩 Highly suspect (<16.8 kHz)     185
   🔼 Fake Hi-Res (upsampled)        12
-  ✖  Decode failed                0
+  Known lossy codec  1
+  Inconclusive  2
+  Partial decode  1
+  Decode failed  0
 
 == Albums ranked (by 🚩/🔼 count, descending) ==
   🚩/🔼 15  ⚠️  0  Some Artist - Debut Album (2006)
   ...
 
 == Flagged files (🚩/🔼 first, each by cutoff ascending) ==
-   12672 Hz  🚩  Some Artist - Album/03. track.flac
-   24598 Hz  🔼  Some Artist - Hi-Res Album/01. track.flac
-   17800 Hz  ⚠️  Other Artist - Album/05. track.flac
+   12672 Hz  🚩  Some Artist - Album/03. track.flac  Status: ok  Reason: -  Valid frames: 88200
+   24598 Hz  🔼  Some Artist - Hi-Res Album/01. track.flac  Status: ok  Reason: -  Valid frames: 288000
+   17800 Hz  ⚠️  Other Artist - Album/05. track.flac  Status: ok  Reason: -  Valid frames: 96000
    ...
 ```
 
-With `--json` you also get machine-readable output. Hi-Res files additionally carry
-`hires_ext_db`; every result carries `format_label` and a `holes` count:
+### Processing status and JSON v2
+
+`check` accepts `--json` and `--report` for one file or a directory. For one file the
+report root is its parent directory. Each path contributes once to `summary`.
+Only `status == "ok"` has a `verdict`, spectral metrics and eligibility for album ranking.
+A `clean` result cannot prove a lossless source.
+
+| Status | Meaning |
+| --- | --- |
+| `ok` | Complete decode with usable spectral evidence. `reason` is null. |
+| `inconclusive` | Fewer than 8,192 frames, silence in the complete windows, invalid spectrum or an unobservable band. The highest FFT bin must reach 19 kHz for rates ≤48 kHz and 28 kHz for higher rates. This excludes 32 and 50 kHz inputs respectively. |
+| `known_lossy` | The selected track uses a lossy codec such as AAC. The decoder is skipped, so `valid_frames` is zero. ALAC in the same M4A container proceeds through the PCM checks. |
+| `partial` / `error` | Reading, decoding or integrity checks failed after some frames / before any frames. See `reason` and `error`. |
+
+`valid_frames` counts decoded frames per channel. The checker stops at the first bad packet.
+It compares frame counts when available in sample units, using AIFF COMM directly.
+For streams without a reliable length, an early EOF can be indistinguishable from a normal end.
+Single-file `partial` and `error` results exit nonzero after reporting. Directory scans preserve
+per-file failures in the report. Traversal errors are separate from `scanned` and cause a nonzero exit.
+
+**Migration from unversioned reports.** Select `schema_version == 2` and check `status`
+before reading `verdict`. Filtering only on the absence of `error` would include skipped inputs.
+The example selects strong PCM transcode alerts.
 
 ```json
 {
-  "root": "/Users/you/Music",
-  "scanned": 2786,
-  "summary": { "clean": 2469, "narrowed": 234, "suspect": 83, "upsampled": 12, "error": 0 },
+  "schema_version": 2,
+  "root": "/music",
+  "scanned": 3,
+  "summary": { "clean": 0, "narrowed": 0, "suspect": 1, "upsampled": 0, "known_lossy": 1, "inconclusive": 1, "partial": 0, "error": 0 },
   "results": [
-    { "path": "Album/track.flac", "format_label": "FLAC", "sample_rate": 44100, "cutoff_hz": 12672.0, "ratio": 0.5747, "holes": 0, "verdict": "suspect" },
-    { "path": "HiRes/track.flac", "format_label": "FLAC", "sample_rate": 96000, "cutoff_hz": 24598.0, "ratio": 0.5125, "hires_ext_db": -114.3, "holes": 0, "verdict": "upsampled" }
-  ]
+    { "path": "track.flac", "status": "ok", "reason": null, "format_label": "FLAC", "sample_rate": 44100, "valid_frames": 88200, "expected_frames": 88200, "cutoff_hz": 12672.0, "ratio": 0.5747, "holes": 0, "verdict": "suspect" },
+    { "path": "short.wav", "status": "inconclusive", "reason": "too_short", "format_label": "PCM_S16LE", "sample_rate": 44100, "valid_frames": 4096, "expected_frames": 4096 },
+    { "path": "song.m4a", "status": "known_lossy", "reason": "lossy_codec", "format_label": "AAC", "sample_rate": 44100, "valid_frames": 0 }
+  ],
+  "traversal_errors": []
 }
+```
+
+```bash
+jq -r 'select(.schema_version == 2) | .results[] | select(.status == "ok" and .verdict == "suspect") | .path' scan.json
 ```
 
 ### Options
@@ -205,9 +235,9 @@ With `--json` you also get machine-readable output. Hi-Res files additionally ca
 | `--peak-db`    | `65`                    | Peak-relative threshold (dB below the spectral peak) for the default detector. Calibrated; override only for debugging. |
 | `--noise-floor`| off                     | Use the legacy noise-floor detector (with `--threshold`) instead of peak-relative. Kept for comparison. |
 | `--threshold`  | `10.0`                  | Noise-floor multiplier — only used with `--noise-floor`. |
-| `--report`     | stdout                  | Write the text report to this file (directory scan only). |
-| `--json`       | —                       | Also write a JSON report to this file (directory scan only). |
-| `--ext`        | `flac,wav,m4a,aif,aiff,caf,alac` | Comma-separated extensions to scan. Lossless/PCM containers only — scanning mp3 etc. is pointless for fake-lossless detection, and DSD goes through `check-dsd`. |
+| `--report`     | stdout                  | Write the text report to this file. |
+| `--json`       | —                       | Also write a JSON report to this file. |
+| `--ext`        | `flac,wav,m4a,aif,aiff,caf,alac` | Directory scan filter. The selected audio track identifies the codec. Use `check-dsd` for DSD. |
 | `--jobs`       | CPU cores               | Number of parallel worker threads. |
 | `--lang`       | `zh`                    | Output language for logs and reports: `zh` (中文, default) or `en`. The JSON report is unaffected. |
 
