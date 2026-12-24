@@ -147,6 +147,9 @@ cargo run --release -- check "path/to/song.flac"
 cargo run --release -- check ~/Music --report scan.txt --json scan.json
 ```
 
+`--report`、`--json` 和 `export-spectrum` 的 CSV 输出都要使用**互不相同的新路径**。
+如果目标文件或链接已存在，或者两份报告指向同一路径，命令将以非零状态退出。再次运行时请换一个新文件名。
+
 文本报告含：汇总、**按专辑排行**（🚩/🔼 数量降序——整张专辑同档位低截止＝来源八成有损，这是最强
 信号）、完整可疑清单（🚩/🔼 在前、按截止频率升序），以及**解码失败清单**（显式列出，绝不静默跳过）：
 

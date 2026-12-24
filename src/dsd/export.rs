@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::dsd::metrics::PowerSpectrum;
 use crate::dsd::run::{accumulate, mix_power, open_reader};
 use crate::i18n::Lang;
+use crate::output::OutputSet;
 
 /// Power floor (linear) so empty bins map to a finite dB instead of -inf.
 const POWER_FLOOR: f64 = 1e-30;
@@ -72,7 +73,7 @@ pub fn run_export_spectrum(args: ExportArgs) -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("{} ({}): {e}", lang.pick("写 CSV 失败", "failed to write CSV"), out.display());
+            eprintln!("{}: {e}", lang.pick("写 CSV 失败，请使用新文件名", "failed to write CSV, use a new file"));
             1
         }
     }
@@ -108,7 +109,8 @@ fn default_output(file: &Path) -> PathBuf {
 
 /// Write `frequency_hz,power_db` rows. Returns the number of data rows written.
 fn write_csv(out: &Path, ps: &PowerSpectrum) -> std::io::Result<usize> {
-    let mut w = BufWriter::new(std::fs::File::create(out)?);
+    let mut outputs = OutputSet::default();
+    let mut w = BufWriter::new(outputs.reserve(out)?);
     writeln!(w, "frequency_hz,power_db")?;
     let mut rows = 0;
     for (i, &p) in ps.power.iter().enumerate() {
@@ -118,5 +120,6 @@ fn write_csv(out: &Path, ps: &PowerSpectrum) -> std::io::Result<usize> {
         rows += 1;
     }
     w.flush()?;
+    outputs.commit();
     Ok(rows)
 }
