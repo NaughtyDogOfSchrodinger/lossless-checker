@@ -1,0 +1,10 @@
+{
+  "baseline": "29d1480b126a060c08f94f95594bcad7394e802d",
+  "jobs": 1,
+  "high_bitrate": {"mp3_320": 0.2, "aac_256": 0.2, "aac_320": 0.2, "opus_192": 0.2, "opus_256": 0.2},
+  "bootstrap": {"seed": 20261224, "draws": 5000},
+  "limits_pp": {"high_recall_min": 5, "original_fpr_max": 1, "mp3_128_recall_min": -1},
+  "lossprint": {"cli": "1.1", "model": "1.0", "threshold": 0.5},
+  "excerpt_seconds": 14.5,
+  "sqam_zip_sha256": "7d6fcd0fc42354637291792534b61bf129612f221f8efef97b62e8942a8686aa"
+}
