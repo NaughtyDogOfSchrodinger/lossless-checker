@@ -135,6 +135,8 @@ mod tests {
                 cutoff_hz,
                 holes: vec![],
                 hires_ext_db: None,
+                stereo: None,
+                diagnostics: None,
             };
             for rate in [44_100, 48_000] {
                 let verdict = classify(&features, rate);

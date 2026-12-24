@@ -1,4 +1,4 @@
-//! Decode the selected audio track to mono PCM, retaining progress on failures.
+//! Decode the selected audio track to interleaved PCM blocks, retaining progress on failures.
 
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
@@ -20,6 +20,8 @@ pub struct TrackInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sample_rate: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub channels: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_frames: Option<u64>,
     /// Successfully decoded PCM frames per channel, including on an incomplete read.
     pub valid_frames: u64,
@@ -27,7 +29,7 @@ pub struct TrackInfo {
 
 pub enum Audio {
     KnownLossy,
-    Pcm { samples: Vec<f32>, sample_rate: u32 },
+    Pcm { sample_rate: u32 },
 }
 
 pub struct DecodeError {
@@ -130,7 +132,12 @@ fn expected_frames(source: FrameCount, params: &CodecParameters, rate: Option<u3
     params.n_frames.filter(|&n| n > 0 && n != u64::MAX)
 }
 
-pub fn decode_audio(path: &Path, info: &mut TrackInfo) -> Result<Audio, DecodeError> {
+/// Deliver blocks in time order. Only a fully verified decode may use the accumulated evidence.
+pub fn decode_audio(
+    path: &Path,
+    info: &mut TrackInfo,
+    mut consume: impl FnMut(&[f32], u32, usize),
+) -> Result<Audio, DecodeError> {
     let mut file = File::open(path).map_err(|e| DecodeError::new("open_error", e))?;
     let source = frame_count_source(&mut file).map_err(|e| DecodeError::new("read_error", e))?;
     file.rewind()
@@ -174,6 +181,7 @@ pub fn decode_audio(path: &Path, info: &mut TrackInfo) -> Result<Audio, DecodeEr
             }),
     );
     info.sample_rate = params.sample_rate.filter(|&rate| rate > 0);
+    info.channels = params.channels.map(|c| c.count()).filter(|&n| n > 0);
 
     // This is a fact about the current track, independent of its prior history.
     // No decoder or spectral analysis is needed, so valid_frames stays zero.
@@ -190,7 +198,8 @@ pub fn decode_audio(path: &Path, info: &mut TrackInfo) -> Result<Audio, DecodeEr
         .map_err(|e| DecodeError::new("decoder_error", e))?;
 
     info.expected_frames = expected_frames(source, decoder.codec_params(), info.sample_rate);
-    let mut samples = Vec::new();
+    let mut buffer: Option<SampleBuffer<f32>> = None;
+    let mut layout = None;
     loop {
         let packet = match format.next_packet() {
             Ok(packet) => packet,
@@ -208,29 +217,40 @@ pub fn decode_audio(path: &Path, info: &mut TrackInfo) -> Result<Audio, DecodeEr
             .map_err(|e| DecodeError::new("decode_error", e))?;
         let spec = *audio.spec();
         let channels = spec.channels.count();
-        if channels == 0 || spec.rate == 0 || info.sample_rate.is_some_and(|sr| sr != spec.rate) {
+        if channels == 0
+            || spec.rate == 0
+            || info.sample_rate.is_some_and(|sr| sr != spec.rate)
+            || layout.is_some_and(|c| c != spec.channels)
+        {
             return Err(DecodeError::new(
                 "invalid_stream",
                 "invalid or changing signal format",
             ));
         }
         info.sample_rate = Some(spec.rate);
-        let mut buffer = SampleBuffer::<f32>::new(audio.capacity() as u64, spec);
-        buffer.copy_interleaved_ref(audio);
-        for frame in buffer.samples().chunks_exact(channels) {
-            let mono = frame.iter().sum::<f32>() / channels as f32;
-            if !mono.is_finite() {
-                info.valid_frames = samples.len() as u64;
-                return Err(DecodeError::new("invalid_sample", "non-finite PCM"));
-            }
-            samples.push(mono);
+        info.channels = Some(channels);
+        layout = Some(spec.channels);
+        let frames = audio.frames();
+        let block = buffer.get_or_insert_with(|| SampleBuffer::new(frames as u64, spec));
+        if block.capacity() < frames * channels {
+            *block = SampleBuffer::new(frames as u64, spec);
         }
-        info.valid_frames = samples.len() as u64;
-    }
-    if let FrameCount::Aiff(count) = source {
-        // Trailing AIFF metadata can otherwise be returned as PCM.
-        samples.truncate(count as usize);
-        info.valid_frames = samples.len() as u64;
+        block.copy_interleaved_ref(audio);
+        // Symphonia can return trailing AIFF metadata as PCM. Limit each block
+        // before accumulating evidence, rather than trimming the signal afterwards.
+        let frames = match source {
+            FrameCount::Aiff(n) => n.saturating_sub(info.valid_frames).min(frames as u64) as usize,
+            _ => frames,
+        };
+        let samples = &block.samples()[..frames * channels];
+        if let Some(invalid) = samples.iter().position(|s| !s.is_finite()) {
+            info.valid_frames += (invalid / channels) as u64;
+            return Err(DecodeError::new("invalid_sample", "non-finite PCM"));
+        }
+        if frames > 0 {
+            consume(samples, spec.rate, channels);
+            info.valid_frames += frames as u64;
+        }
     }
     if info.expected_frames.is_none() {
         info.expected_frames = expected_frames(source, decoder.codec_params(), info.sample_rate);
@@ -249,14 +269,11 @@ pub fn decode_audio(path: &Path, info: &mut TrackInfo) -> Result<Audio, DecodeEr
             "decoded audio checksum mismatch",
         ));
     }
-    if samples.is_empty() {
+    if info.valid_frames == 0 {
         return Err(DecodeError::new("empty", "no frames decoded"));
     }
     let sample_rate = info
         .sample_rate
         .ok_or_else(|| DecodeError::new("no_rate", "unknown sample rate"))?;
-    Ok(Audio::Pcm {
-        samples,
-        sample_rate,
-    })
+    Ok(Audio::Pcm { sample_rate })
 }

@@ -92,6 +92,23 @@ pub fn build_single_report(o: &Outcome, lang: Lang) -> String {
             lang.pick("相对频谱峰值，越低代表高频越空", "relative to spectral peak, lower = emptier highs")
         );
     }
+    if let Some(stereo) = &features.stereo {
+        let _ = writeln!(s, "{}", lang.pick(
+            "分频带声道相关性与中侧能量占比（仅供参考）",
+            "Stereo correlation and Mid/Side energy shares (informational)"
+        ));
+        for band in &stereo.bands {
+            let _ = write!(s, "  {}–{} Hz  ", band.low_hz, band.high_hz);
+            match (band.correlation, band.mid_share, band.side_share) {
+                (Some(r), Some(mid), Some(side)) => {
+                    let _ = writeln!(s, "r={r:.3}  M/S={:.1}%/{:.1}%", mid * 100.0, side * 100.0);
+                }
+                _ => {
+                    let _ = writeln!(s, "{} ({})", lang.pick("跳过", "Skipped"), band.reason.unwrap_or("-"));
+                }
+            }
+        }
+    }
     if features.holes.is_empty() {
         let _ = writeln!(s, "{}", lang.pick("频谱空洞: 无明显空洞", "Spectral holes: none significant"));
     } else {
@@ -267,12 +284,14 @@ fn summarize(outcomes: &[Outcome]) -> Summary {
 }
 
 #[derive(Serialize)]
-struct AnalysisJson {
+struct AnalysisJson<'a> {
     cutoff_hz: f32,
     ratio: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
     hires_ext_db: Option<f32>,
     holes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stereo: Option<&'a crate::spectrum::StereoFeatures>,
     verdict: Verdict,
 }
 
@@ -284,7 +303,7 @@ struct ResultJson<'a> {
     #[serde(flatten)]
     info: &'a TrackInfo,
     #[serde(flatten)]
-    analysis: Option<AnalysisJson>,
+    analysis: Option<AnalysisJson<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<&'a str>,
 }
@@ -311,6 +330,7 @@ pub fn build_json<'a>(
                 ratio: (features.cutoff_hz / nyquist * 10000.0).round() / 10000.0,
                 hires_ext_db: features.hires_ext_db.map(|db| (db * 10.0).round() / 10.0),
                 holes: features.holes.len(),
+                stereo: features.stereo.as_ref(),
                 verdict: *verdict,
             }),
             _ => None,

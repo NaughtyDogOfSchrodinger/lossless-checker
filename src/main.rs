@@ -19,6 +19,7 @@
 
 mod check;
 mod decode;
+mod diagnostics;
 mod dsd;
 mod i18n;
 mod output;
@@ -280,6 +281,7 @@ fn opts(cli: &CheckArgs) -> SpectrumOpts {
     SpectrumOpts {
         peak_db: if cli.noise_floor { None } else { Some(cli.peak_db) },
         threshold_mult: cli.threshold,
+        diagnostics: false,
     }
 }
 
