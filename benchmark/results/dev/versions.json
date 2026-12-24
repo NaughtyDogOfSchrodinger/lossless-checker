@@ -1,0 +1,7 @@
+{
+  "ffmpeg": "ffmpeg version 7.0.2 Copyright (c) 2000-2024 the FFmpeg developers",
+  "libavcodec": "libavcodec     61.  3.100 / 61.  3.100",
+  "libmp3lame": "3.100",
+  "libopus": "1.5.2",
+  "protocol": "e800bdfc30fb6e99011284cfce0af9294a47a59a887b2dffe9c2048986a8fedc"
+}

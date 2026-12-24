@@ -1,0 +1,17 @@
+name: Benchmark checks
+on:
+  pull_request:
+    paths: ['benchmark/**', '.github/workflows/benchmark.yml']
+  push:
+    branches: [master]
+    paths: ['benchmark/**', '.github/workflows/benchmark.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m unittest discover -s benchmark -v

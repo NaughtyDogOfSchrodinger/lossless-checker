@@ -36,6 +36,9 @@ remain current. Research tasks can finish with a documented decision to drop a d
 
 ## First experiment
 
+The [paired pilot and frozen baseline](benchmark/README.md) include all per-file
+results and commands to reproduce the measurements locally.
+
 Freeze the [current classifier](https://github.com/NaughtyDogOfSchrodinger/lossless-checker/blob/29d1480b126a060c08f94f95594bcad7394e802d/src/verdict.rs#L78-L100)
 and compare it with [lossprint](https://github.com/maxdjohnson/lossprint) on the **same files**.
 Include files that pass the cutoff test. Preselecting only flagged tracks would hide precisely the
