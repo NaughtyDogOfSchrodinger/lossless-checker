@@ -162,10 +162,10 @@ sorted by cutoff), and a **decode-failure list** (surfaced, never silently dropp
 
 ```
 == Summary ==
-  ✅ Likely lossless (≥19kHz)     2086
-  ⚠️  Narrowed HF (16.5-19kHz)     515
-  🚩 Highly suspect (<16.5kHz)    185
-  🔼 Fake Hi-Res (upsampled)      12
+  ✅ Likely lossless (≥19 kHz)      2086
+  ⚠️ Narrowed HF [16.8, 19) kHz     515
+  🚩 Highly suspect (<16.8 kHz)     185
+  🔼 Fake Hi-Res (upsampled)        12
   ✖  Decode failed                0
 
 == Albums ranked (by 🚩/🔼 count, descending) ==
@@ -217,7 +217,7 @@ also stops at ~21–22 kHz — only ~88% of their 24 kHz Nyquist).
 | Cutoff           | Verdict |
 |------------------|---------|
 | `≥ 19 kHz`       | ✅ Looks like real lossless |
-| `16.8 – 19 kHz`  | ⚠️ Narrowed — possible high-bitrate transcode, check manually |
+| `[16.8, 19) kHz`  | ⚠️ Narrowed — possible high-bitrate transcode, check manually |
 | `< 16.8 kHz`     | 🚩 Clear cliff — highly suspect fake lossless |
 
 For **Hi-Res** files (> 48 kHz) the question is instead *"does real content actually reach past the
