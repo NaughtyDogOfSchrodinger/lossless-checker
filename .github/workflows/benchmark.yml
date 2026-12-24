@@ -15,3 +15,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: python3 -m unittest discover -s benchmark -v
+      - run: python3 -m unittest benchmark.lossprint.test_run -v
+      - name: Recompute comparisons without downloading audio or models
+        run: |
+          for split in dev blind; do
+            d="benchmark/results/$split"
+            python3 benchmark/score.py "$d/manifest.jsonl" "$d/baseline.jsonl" "benchmark/lossprint/results/$split/model.jsonl" > /dev/null
+          done

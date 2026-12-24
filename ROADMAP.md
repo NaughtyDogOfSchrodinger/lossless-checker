@@ -37,7 +37,10 @@ remain current. Research tasks can finish with a documented decision to drop a d
 ## First experiment
 
 The [paired pilot and frozen baseline](benchmark/README.md) include all per-file
-results and commands to reproduce the measurements locally.
+results and commands to reproduce the measurements locally. The [lossprint
+comparison](benchmark/lossprint/README.md) supports keeping that CLI optional.
+It detected all 65 high-rate round trips on this small holdout, but missed 12 of
+13 MP3 320 round trips after low-pass filtering.
 
 Freeze the [current classifier](https://github.com/NaughtyDogOfSchrodinger/lossless-checker/blob/29d1480b126a060c08f94f95594bcad7394e802d/src/verdict.rs#L78-L100)
 and compare it with [lossprint](https://github.com/maxdjohnson/lossprint) on the **same files**.
