@@ -369,7 +369,7 @@ impl EdgeStats {
             return;
         }
         let lower = mean(&p[edge - 16..edge - 8]);
-        if lower < peak * 10f64.powf(-7.5) {
+        if lower == 0.0 || lower < peak * 10f64.powf(-7.5) {
             return;
         }
         let upper = mean(&p[edge + 2..edge + 10]);
@@ -382,5 +382,114 @@ impl EdgeStats {
             before > lower * 0.01 && db_drop(before, mean(&p[i..i + 3])) >= 15.0
         });
         self.sharp += (steep && drop >= 25.0) as u64;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Deterministic powers in aligned FFT cells, independent of decoder quantization.
+    fn spectrum(rate: u32, level: impl Fn(usize) -> f64) -> Vec<f64> {
+        (0..FFT_SIZE / 2)
+            .map(|bin| level(bin * rate as usize / FFT_SIZE / CELL * CELL))
+            .collect()
+    }
+
+    #[test]
+    fn persistent_lowpass_has_a_cliff_but_no_two_sided_holes() {
+        let mut d = Diagnostics::new(44100, 1);
+        let frame = spectrum(44100, |hz| if hz < 17_000 { 1.0 } else { 1e-8 });
+        for _ in 0..5 {
+            d.observe(0, &frame);
+        }
+        let report = d.finish();
+        let h = report.lossy_history;
+        assert_eq!(h.valid, 5);
+        assert_eq!(h.transitions, 5);
+        assert_eq!(h.dominant_edge_hz, Some(17_000));
+        assert_eq!(h.edge_share, Some(1.0));
+        assert_eq!(h.mean_width_hz, Some(125.0));
+        assert!((h.mean_drop_db.unwrap() - 80.0).abs() < 1e-6);
+        assert!((h.mean_slope_db_per_khz.unwrap() - 640.0).abs() < 1e-6);
+        assert_eq!(h.shape, Some(true));
+        assert_eq!(h.hole_fraction, Some(0.0));
+        assert_eq!(h.sparsity, Some(false));
+        assert_eq!(report.upsampling.reason, Some("not_high_rate"));
+    }
+
+    #[test]
+    fn runs_are_channel_local_and_reset_after_quiet_gaps() {
+        let mut d = Diagnostics::new(48_000, 2);
+        let gap = spectrum(48_000, |hz| {
+            if (10_000..10_375).contains(&hz) {
+                0.0
+            } else {
+                1.0
+            }
+        });
+        let flat = spectrum(48_000, |_| 1.0);
+        let quiet = spectrum(48_000, |_| 0.0);
+        for a in [&gap, &gap, &quiet, &gap] {
+            d.observe(0, a);
+            d.observe(1, &flat);
+        }
+        let h = d.finish().lossy_history;
+        let frame = FFT_SIZE as f64 / 48_000.0;
+        assert_eq!((h.valid, h.quiet, h.insufficient_band), (7, 1, 0));
+        assert!((h.longest_hole_s - 2.0 * frame).abs() < 1e-9);
+        assert!((h.hole_area_hz_s - 9.0 * CELL as f64 * frame).abs() < 1e-9);
+        assert!(h.local_entropy.unwrap() < 1.0 && h.flatness.unwrap() < 1.0);
+    }
+
+    #[test]
+    fn insufficient_support_abstains_and_never_pools_short_channels() {
+        for (rate, level, expected) in [
+            (8_000, 1.0, "insufficient_high_band"),
+            (44_100, 0.0, "quiet_windows"),
+            (44_100, 1.0, "too_few_windows"),
+            (2_000_000, 1.0, "insufficient_frequency_resolution"),
+        ] {
+            let mut d = Diagnostics::new(rate, 2);
+            for _ in 0..2 {
+                for ch in 0..2 {
+                    d.observe(ch, &spectrum(rate, |_| level));
+                }
+            }
+            let h = d.finish().lossy_history;
+            assert_eq!(h.reason, Some(expected));
+            assert_eq!((h.shape, h.sparsity, h.combined), (None, None, None));
+        }
+    }
+
+    #[test]
+    fn resampling_edges_require_support_and_do_not_imply_lossy_history() {
+        for (index, hz) in EDGES.into_iter().enumerate() {
+            let rate = if index == 2 { 192_000 } else { 96_000 };
+            let mut d = Diagnostics::new(rate, 1);
+            let p = spectrum(rate, |f| if f < hz / CELL * CELL { 1.0 } else { 0.0 });
+            for _ in 0..5 {
+                d.observe(0, &p);
+            }
+            let report = d.finish();
+            assert_eq!(report.upsampling.edges[index].sharp, 5);
+            assert_eq!(report.upsampling.candidate, Some(true));
+            assert_eq!(report.lossy_history.combined, Some(false));
+            assert!((report.lossy_history.local_entropy.unwrap() - 1.0).abs() < 1e-9);
+            assert_eq!(report.lossy_history.flatness, Some(1.0));
+            if rate == 96_000 {
+                assert_eq!(report.upsampling.edges[2].reason, Some("unobservable"));
+            }
+        }
+        let mut d = Diagnostics::new(192_000, 1);
+        for _ in 0..5 {
+            d.observe(
+                0,
+                &spectrum(192_000, |hz| if hz > 60_000 { 1.0 } else { 0.0 }),
+            );
+        }
+        let u = d.finish().upsampling;
+        assert_eq!(u.candidate, None);
+        assert_eq!(u.reason, Some("insufficient_lower_band"));
     }
 }
