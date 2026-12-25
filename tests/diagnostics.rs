@@ -107,6 +107,13 @@ fn opt_in_measurements_preserve_per_file_results_and_do_not_mix_signals() {
     let (zh, parallel) = lib.check(".", "zh", "4", true);
     assert_eq!(data, parallel);
     assert_eq!(data["scanned"], 9);
+    assert_eq!(baseline["albums"][0]["transcode"]["eligible"], 0);
+    assert_eq!(
+        data["albums"][0]["transcode"],
+        serde_json::json!({
+            "matched": 2, "eligible": 4, "excluded": 5, "ratio": 0.5, "limited": false
+        })
+    );
     assert_eq!(data["summary"], baseline["summary"]);
     assert!(!plain.contains("Lossy history diagnostic") && !plain.contains("Resampling edge"));
     let rows = data["results"].as_array().unwrap();

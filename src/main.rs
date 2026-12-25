@@ -1,21 +1,8 @@
-// Fake-lossless detector — analyze one file or a whole library to flag audio that is not the
-// genuine lossless it claims to be.
+// Stream PCM into per-channel spectra. The default classifier flags limited
+// bandwidth for review. Short-time diagnostics estimate prior compression
+// and resampling independently. Neither measurement establishes provenance.
 //
-// Three signals, all derived from the decoded PCM (the file's container/metadata is never
-// trusted):
-//   1. High-frequency cutoff cliff — lossy transcodes (MP3/AAC) low-pass at a fixed Hz, leaving
-//      almost no energy above it. Genuine lossless extends naturally toward ~20kHz.
-//   2. Sample-rate authenticity — a hi-res (>48k) file whose real content walls at the CD
-//      Nyquist (~22kHz) is CD/lossy material upsampled into a hi-res container.
-//   3. Spectral holes — AAC/Vorbis-style notches (report-only; too false-positive-prone to judge on).
-//
-// This is a heuristic (classical/vocal/old recordings naturally have little HF and may false-
-// positive); its value is batch-flagging the highly suspicious. It is strictly read-only.
-//
-// Two subcommands:
-//   `check`     — the PCM fake-lossless detector above (FLAC/ALAC/WAV/…). DSD is not handled here.
-//   `check-dsd` — native DSD authenticity check: parses .dsf/.dff itself, measures the noise-shaping
-//                 spectrum of the raw 1-bit stream (no ffmpeg). See `mod dsd`.
+// Native DSD analysis and spectrum export operate on the raw 1-bit streams.
 
 mod album;
 mod check;

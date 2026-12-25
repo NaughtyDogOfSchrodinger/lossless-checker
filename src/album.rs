@@ -193,8 +193,11 @@ fn cluster(cutoffs: &mut [u32]) -> (usize, Option<[u32; 2]>) {
 
 // The independent diagnostic may abstain. Never turn a bandwidth verdict
 // or an already lossy input into compression-history evidence.
-fn transcode_evidence(_: &SpectralFeatures) -> Option<bool> {
-    None
+fn transcode_evidence(features: &SpectralFeatures) -> Option<bool> {
+    features
+        .diagnostics
+        .as_ref()
+        .and_then(|d| d.lossy_history.combined)
 }
 
 pub(crate) fn pcm(root: &Path, outcomes: &[Outcome]) -> Vec<Album> {
