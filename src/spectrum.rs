@@ -501,4 +501,130 @@ mod tests {
             feat.cutoff_hz
         );
     }
+
+    const RATE: u32 = 44_100;
+
+    fn options() -> SpectrumOpts {
+        SpectrumOpts {
+            peak_db: Some(65.0),
+            threshold_mult: 10.0,
+            diagnostics: false,
+        }
+    }
+
+    fn tones(i: usize) -> (f32, f32) {
+        let phase = std::f64::consts::TAU * i as f64 / RATE as f64;
+        (
+            (phase * 1000.0).sin() as f32 * 0.5,
+            (phase * 20500.0).sin() as f32 * 0.25,
+        )
+    }
+
+    #[test]
+    fn arbitrary_packet_boundaries_and_tail_preserve_each_power_sum() {
+        let samples: Vec<f32> = (0..FFT_SIZE * 7 + 391)
+            .flat_map(|i| {
+                let (low, high) = tones(i);
+                [low + high, low - high]
+            })
+            .collect();
+        let mut reference = Spectrum::new(RATE, 2, false);
+        reference.push(&samples[..7 * FFT_SIZE * 2]);
+
+        let mut stream = Spectrum::new(RATE, 2, false);
+        let capacity = stream.pending.capacity();
+        let mut rest = samples.as_slice();
+        // Includes splits within an interleaved frame and within a single FFT window.
+        for n in [1, 37, 8192, 3, 40961, 512, 93].into_iter().cycle() {
+            let (chunk, next) = rest.split_at(n.min(rest.len()));
+            stream.push(chunk);
+            assert_eq!(stream.pending.capacity(), capacity);
+            rest = next;
+            if rest.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(stream.windows, 7);
+        assert_eq!(stream.pending.len(), 2 * 391);
+        assert_eq!(stream.sums, reference.sums);
+        assert_eq!(
+            stream.stereo.unwrap().cross,
+            reference.stereo.unwrap().cross
+        );
+    }
+
+    #[test]
+    fn quiet_intro_and_incomplete_last_window() {
+        let mut stream = Spectrum::new(RATE, 2, false);
+        let mut short = Spectrum::new(RATE, 2, false);
+        let silence = vec![0.0; FFT_SIZE * 2];
+        for _ in 0..25 {
+            stream.push(&silence);
+        }
+        short.push(&silence);
+        let burst: Vec<f32> = (0..FFT_SIZE)
+            .flat_map(|i| {
+                let (low, high) = tones(i);
+                [low + high, low - high]
+            })
+            .collect();
+        stream.push(&burst);
+        short.push(&burst[..burst.len() - 2]);
+        assert!(stream.finish(options()).unwrap().cutoff_hz > 20_500.0);
+        assert!(matches!(short.finish(options()), Err("silence")));
+    }
+
+    #[test]
+    fn band_guards_leave_the_cutoff_independent_of_stereo_statistics() {
+        for (scale, reason) in [
+            (1.0, Some("dual_mono")),
+            (0.01, Some("panned")),
+            (0.9, None),
+        ] {
+            let mut stream = Spectrum::new(RATE, 2, false);
+            for i in 0..FFT_SIZE {
+                let (low, high) = tones(i);
+                stream.push(&[low + high, scale * (low + high)]);
+            }
+            let features = stream.finish(options()).unwrap();
+            assert!(features.cutoff_hz > 20_500.0);
+            let stereo = features.stereo.unwrap();
+            let hi = stereo.bands.last().unwrap();
+            assert_eq!(hi.reason, reason);
+            if reason.is_some() {
+                assert!(
+                    hi.correlation.is_none() && hi.mid_share.is_none() && hi.side_share.is_none()
+                );
+            } else {
+                assert!(hi.correlation.unwrap() > 0.999);
+                assert_eq!(stereo.bands[1].reason, Some("weak_band"));
+            }
+        }
+    }
+
+    #[test]
+    fn negligible_opposing_highs_cannot_produce_a_correlation() {
+        let mut stream = Spectrum::new(RATE, 2, false);
+        for i in 0..FFT_SIZE {
+            let (low, high) = tones(i);
+            stream.push(&[low + high * 1e-5, low - high * 1e-5]);
+        }
+        let stereo = stream.finish(options()).unwrap().stereo.unwrap();
+        let high = stereo.bands.last().unwrap();
+        assert_eq!(high.reason, Some("weak_band"));
+        assert!(
+            high.correlation.is_none() && high.mid_share.is_none() && high.side_share.is_none()
+        );
+    }
+
+    #[test]
+    fn more_than_two_channels_preserve_highs_without_assuming_a_stereo_pair() {
+        let mut stream = Spectrum::new(RATE, 3, false);
+        for i in 0..FFT_SIZE {
+            let (low, high) = tones(i);
+            stream.push(&[low, high, -high]);
+        }
+        let features = stream.finish(options()).unwrap();
+        assert!(features.cutoff_hz > 20_500.0 && features.stereo.is_none());
+    }
 }
