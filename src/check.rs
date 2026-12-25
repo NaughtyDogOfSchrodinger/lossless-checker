@@ -11,6 +11,7 @@ pub struct Outcome {
     pub path: PathBuf,
     pub info: TrackInfo,
     pub state: State,
+    pub evidence: Option<Box<crate::evidence::Evidence>>,
 }
 
 pub enum State {
@@ -80,5 +81,6 @@ pub fn analyze_file(path: &Path, opts: SpectrumOpts) -> Outcome {
         path: path.to_path_buf(),
         info,
         state,
+        evidence: None,
     }
 }

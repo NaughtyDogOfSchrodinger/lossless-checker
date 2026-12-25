@@ -8,6 +8,7 @@ use serde::Serialize;
 use crate::album::{self, Album};
 use crate::check::{Outcome, State};
 use crate::decode::TrackInfo;
+use crate::evidence::{Decision, Evidence, Mode};
 use crate::i18n::Lang;
 use crate::verdict::Verdict;
 
@@ -57,9 +58,58 @@ fn status_line(o: &Outcome, lang: Lang) -> String {
                 lang.pick("个有效声道窗口", "valid channel-windows"),
                 label(h.combined, h.reason), lang.pick("升频边缘", "Resampling edge"),
                 label(u.candidate, u.reason));
+            if o.evidence.is_some() {
+                let _ = write!(line, "  {} {}  {} {}", lang.pick("截止形态", "Shape"),
+                    label(h.shape, h.reason), lang.pick("稀疏特征", "Sparsity"),
+                    label(h.sparsity, h.reason));
+            }
         }
     }
+    if let Some(e) = &o.evidence {
+        append_evidence(&mut line, e, lang);
+    }
     line
+}
+
+fn append_evidence(line: &mut String, e: &Evidence, lang: Lang) {
+    let m = &e.model;
+    let label = match e.history.decision {
+        Decision::Alert => lang.pick("有转码线索", "signal"),
+        Decision::NoSignal => lang.pick("未检出线索", "no signal"),
+        Decision::Abstain => lang.pick("证据不足", "undecided"),
+        Decision::Skipped => lang.pick("已跳过", "skipped"),
+    };
+    let _ = write!(line, "  {} {} [{} / {}]  {} {}",
+        lang.pick("有损历史", "Lossy history"), label,
+        e.history.decision.code(), e.history.reason,
+        lang.pick("模型", "Model"), m.status);
+    if let Some(reason) = m.reason {
+        let _ = write!(line, " ({reason})");
+    }
+    if let (Some(score), Some(coverage)) = (m.score, m.planned_coverage) {
+        let _ = write!(line, "  {} {score:.6}  {} {:.1}%",
+            lang.pick("原始分数", "Raw score"), lang.pick("计划覆盖", "Planned coverage"),
+            coverage * 100.0);
+        let _ = write!(line, " ({} {})", m.planned_windows.len(), lang.pick("个窗口", "windows"));
+        if !m.unsampled_ranges.is_empty() {
+            let _ = write!(line, "  {}", lang.pick("计划未采样帧区间", "Planned frame gaps"));
+            for &[start, length] in &m.unsampled_ranges {
+                let _ = write!(line, " [{start},{})", start + length);
+            }
+        }
+        if let Some(codec) = &m.estimated_encoder {
+            let _ = write!(line, "  {} {codec}", lang.pick("估计编码家族", "Estimated codec"));
+        }
+        if let Some(kbps) = m.estimated_bitrate_kbps {
+            let _ = write!(line, "  {} {kbps:.1} kbps", lang.pick("估计码率", "Estimated bitrate"));
+        }
+    }
+    let origin = &e.sample_rate_origin;
+    let _ = write!(line, "  {} {} ({})", lang.pick("采样率来源", "Sample-rate origin"),
+        origin.decision, origin.basis);
+    if !e.conflicts.is_empty() {
+        let _ = write!(line, "  {} {}", lang.pick("证据分歧", "Disagreements"), e.conflicts.join(", "));
+    }
 }
 
 pub fn build_single_report(o: &Outcome, lang: Lang) -> String {
@@ -125,7 +175,9 @@ pub fn build_single_report(o: &Outcome, lang: Lang) -> String {
                 h.low_hz, h.high_hz, lang.pick("深约", "depth ~"), h.depth_db);
         }
     }
-    let _ = writeln!(s, "\n{}: {}\n", lang.pick("判断", "Verdict"), verdict.sentence(lang));
+    let label = if o.evidence.is_some() { lang.pick("DSP 频带判定", "DSP bandwidth") }
+        else { lang.pick("判断", "Verdict") };
+    let _ = writeln!(s, "\n{label}: {}\n", verdict.sentence(lang));
     let _ = writeln!(s, "{}", lang.pick(
         "古典乐、人声、老录音本身高频能量就少，可能误报。建议用 Spek 复核可疑文件。",
         "Classical, vocal and old recordings may have little HF energy. Verify suspects with Spek."
@@ -139,6 +191,7 @@ pub fn build_text_report(
     outcomes: &[Outcome],
     traversal: &[TraversalError],
     albums: &[Album],
+    mode: Mode,
     lang: Lang,
 ) -> String {
     let Summary { clean, narrowed, suspect, upsampled, known_lossy, inconclusive, partial, error } = summarize(outcomes);
@@ -165,7 +218,12 @@ pub fn build_text_report(
     let _ = writeln!(s, "{}: {}", lang.pick("扫描根目录", "Scan root"), root.display());
     let _ = writeln!(s, "{}: {}", lang.pick("文件总数", "Total files"), outcomes.len());
     let _ = writeln!(s);
-    let _ = writeln!(s, "== {} ==", lang.pick("汇总", "Summary"));
+    if let Some(h) = history_summary(mode, outcomes) {
+        let _ = writeln!(s, "== {} ==", lang.pick("有损历史汇总", "Compression history"));
+        let _ = writeln!(s, "  alert {}  no_signal {}  abstain {}  skipped {}",
+            h.alert, h.no_signal, h.abstain, h.skipped);
+    }
+    let _ = writeln!(s, "== {} ==", lang.pick("DSP 与处理状态汇总", "DSP and processing summary"));
     for (verdict, count) in [
         (Verdict::Clean, clean),
         (Verdict::Narrowed, narrowed),
@@ -188,7 +246,7 @@ pub fn build_text_report(
     album::write_text(&mut s, albums, lang);
 
     let _ = writeln!(s);
-    let _ = writeln!(s, "== {} ==", lang.pick("可疑文件清单（🚩/🔼 在前，各按截止频率升序）", "Flagged files (🚩/🔼 first, each by cutoff ascending)"));
+    let _ = writeln!(s, "== {} ==", lang.pick("DSP 可疑文件清单（🚩/🔼 在前，各按截止频率升序）", "DSP flagged files (🚩/🔼 first, each by cutoff ascending)"));
     if flagged.is_empty() {
         let _ = writeln!(s, "  {}", lang.pick("（无）", "(none)"));
     }
@@ -197,7 +255,7 @@ pub fn build_text_report(
             verdict.icon(), rel_display(root, &o.path), status_line(o, lang));
     }
     if clean > 0 {
-        let _ = writeln!(s, "\n== {} ==", lang.pick("未发现异常", "No anomalies detected"));
+        let _ = writeln!(s, "\n== {} ==", lang.pick("未触发 DSP 截止告警", "No DSP cutoff alert"));
         for o in outcomes {
             if let State::Ok { verdict: Verdict::Clean, features, .. } = &o.state {
                 let _ = writeln!(s, "  {:>6.0} Hz  ✅  {}  {}",
@@ -278,12 +336,41 @@ struct ResultJson<'a> {
     #[serde(flatten)]
     analysis: Option<AnalysisJson<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    evidence: Option<&'a Evidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<&'a str>,
+}
+
+#[derive(Default, Serialize)]
+struct HistorySummary {
+    alert: usize,
+    no_signal: usize,
+    abstain: usize,
+    skipped: usize,
+}
+
+fn history_summary(mode: Mode, outcomes: &[Outcome]) -> Option<HistorySummary> {
+    if mode == Mode::Fast {
+        return None;
+    }
+    let mut counts = HistorySummary::default();
+    for e in outcomes.iter().filter_map(|o| o.evidence.as_deref()) {
+        match e.history.decision {
+            Decision::Alert => counts.alert += 1,
+            Decision::NoSignal => counts.no_signal += 1,
+            Decision::Abstain => counts.abstain += 1,
+            Decision::Skipped => counts.skipped += 1,
+        }
+    }
+    Some(counts)
 }
 
 #[derive(Serialize)]
 pub struct ReportJson<'a> {
     schema_version: u32,
+    mode: Mode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history_summary: Option<HistorySummary>,
     root: String,
     scanned: usize,
     summary: Summary,
@@ -297,6 +384,7 @@ pub fn build_json<'a>(
     outcomes: &'a [Outcome],
     traversal: &'a [TraversalError],
     albums: &'a [Album],
+    mode: Mode,
 ) -> ReportJson<'a> {
     let results = outcomes.iter().map(|o| {
         let analysis = match &o.state {
@@ -317,11 +405,14 @@ pub fn build_json<'a>(
             reason: o.state.reason(),
             info: &o.info,
             analysis,
+            evidence: o.evidence.as_deref(),
             error: o.state.error(),
         }
     }).collect();
     ReportJson {
-        schema_version: 2,
+        schema_version: if mode == Mode::Fast { 2 } else { 3 },
+        mode,
+        history_summary: history_summary(mode, outcomes),
         root: root.to_string_lossy().into_owned(),
         scanned: outcomes.len(),
         summary: summarize(outcomes),

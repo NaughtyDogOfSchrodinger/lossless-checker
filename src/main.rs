@@ -9,7 +9,9 @@ mod check;
 mod decode;
 mod diagnostics;
 mod dsd;
+mod evidence;
 mod i18n;
+mod model;
 mod output;
 mod report;
 mod spectrum;
@@ -26,12 +28,13 @@ use rayon::prelude::*;
 use check::{analyze_file, Outcome};
 use dsd::judge::DsdThresholds;
 use dsd::{run_check_dsd, run_export_spectrum, ChannelSel, DsdCheckArgs, ExportArgs};
+use evidence::Mode;
 use i18n::Lang;
 use report::{build_json, build_single_report, build_text_report, TraversalError};
 use spectrum::SpectrumOpts;
 
 #[derive(Parser)]
-#[command(name = "lossless-checker")]
+#[command(name = "lossless-checker", version)]
 #[command(about = "Detect fake-lossless audio (PCM transcodes/upsampled hi-res) and fake DSD", long_about = None)]
 struct Cli {
     #[command(subcommand)]
@@ -52,6 +55,14 @@ enum Command {
 struct CheckArgs {
     /// Path to a single audio file, or a directory to scan recursively
     path: PathBuf,
+
+    /// Analysis mode. Only deep and forensic use the optional local model.
+    #[arg(long, value_enum, default_value = "fast")]
+    mode: Mode,
+
+    /// Trusted lossprint 1.1.0 executable (default: lossprint on PATH).
+    #[arg(long, value_name = "PATH")]
+    lossprint: Option<PathBuf>,
 
     /// Peak-relative cutoff threshold, in dB below the spectral peak. This is the default detection
     /// method: the cutoff is the highest frequency whose energy stays within this many dB of the
@@ -180,6 +191,13 @@ fn main() {
 
 /// `check` subcommand: the PCM fake-lossless detector.
 fn run_check(cli: CheckArgs) {
+    if cli.mode == Mode::Fast && cli.lossprint.is_some() {
+        eprintln!("{}", cli.lang.pick(
+            "--lossprint 仅适用于 --mode deep 或 --mode forensic",
+            "--lossprint requires --mode deep or --mode forensic",
+        ));
+        exit(2);
+    }
     if let Some(jobs) = cli.jobs {
         // Best-effort: ignore the error if a global pool was already built.
         let _ = rayon::ThreadPoolBuilder::new()
@@ -188,7 +206,7 @@ fn run_check(cli: CheckArgs) {
     }
 
     let single = cli.path.is_file();
-    let (outcomes, traversal) = if single {
+    let (mut outcomes, traversal) = if single {
         (vec![analyze_file(&cli.path, opts(&cli))], Vec::new())
     } else if cli.path.is_dir() {
         run_batch(&cli)
@@ -201,6 +219,7 @@ fn run_check(cli: CheckArgs) {
         exit(1);
     };
 
+    evidence::analyze(cli.mode, cli.lossprint.as_deref(), &mut outcomes);
     if let Err(e) = write_reports(&cli, &outcomes, &traversal, single) {
         eprintln!("{}: {e}", cli.lang.pick("写入报告失败，请使用不同的新文件名", "failed to write reports, use distinct new files"));
         exit(1);
@@ -273,7 +292,7 @@ fn opts(cli: &CheckArgs) -> SpectrumOpts {
     SpectrumOpts {
         peak_db: if cli.noise_floor { None } else { Some(cli.peak_db) },
         threshold_mult: cli.threshold,
-        diagnostics: cli.diagnostics,
+        diagnostics: cli.diagnostics || cli.mode == Mode::Forensic,
     }
 }
 
@@ -341,14 +360,16 @@ fn write_reports(
         let parent = cli.path.parent().filter(|p| !p.as_os_str().is_empty());
         (parent.unwrap_or(Path::new(".")), build_single_report(&outcomes[0], lang))
     } else {
-        (cli.path.as_path(), build_text_report(&cli.path, outcomes, traversal, &albums, lang))
+        (cli.path.as_path(), build_text_report(&cli.path, outcomes, traversal, &albums, cli.mode, lang))
     };
+    let mode = cli.mode.to_possible_value().unwrap();
+    let text = format!("{}: {}\n{text}", lang.pick("分析模式", "Analysis mode"), mode.get_name());
     if let Some(mut file) = text_file {
         file.write_all(text.as_bytes())?;
     }
     if let Some(file) = json_file {
         let mut writer = io::BufWriter::new(file);
-        serde_json::to_writer_pretty(&mut writer, &build_json(root, outcomes, traversal, &albums))?;
+        serde_json::to_writer_pretty(&mut writer, &build_json(root, outcomes, traversal, &albums, cli.mode))?;
         writer.flush()?;
     }
     outputs.commit();
