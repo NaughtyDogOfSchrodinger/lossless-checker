@@ -26,6 +26,7 @@ pub struct History {
     pub transitions: u64,
     pub dominant_edge_hz: Option<usize>,
     pub edge_share: Option<f64>,
+    pub edge_windows: u64,
     pub mean_slope_db_per_khz: Option<f64>,
     pub mean_width_hz: Option<f64>,
     pub mean_drop_db: Option<f64>,
@@ -52,13 +53,32 @@ pub struct Upsampling {
 pub struct RateEdge {
     pub hz: usize,
     pub supported: u64,
+    pub supported_windows: u64,
     pub sharp: u64,
     pub mean_drop_db: Option<f64>,
     pub reason: Option<&'static str>,
 }
 
 #[derive(Default)]
+struct WindowCount {
+    last: Option<u64>,
+    count: u64,
+}
+
+impl WindowCount {
+    // Channel powers contribute to the ratios. A duplicated channel must
+    // never satisfy a minimum duration on its own.
+    fn record(&mut self, frame: u64) {
+        if self.last != Some(frame) {
+            self.count += 1;
+            self.last = Some(frame);
+        }
+    }
+}
+
+#[derive(Default)]
 struct EdgeStats {
+    windows: WindowCount,
     observed: u64,
     sharp: u64,
     drop: f64,
@@ -82,6 +102,7 @@ struct Shape {
     width: f64,
     drop: f64,
     histogram: Vec<u64>,
+    windows: Vec<WindowCount>,
 }
 
 pub struct Diagnostics {
@@ -124,7 +145,8 @@ impl Diagnostics {
             usable: vec![0; channels],
             runs: vec![vec![0; HISTORY_END]; channels],
             shape: Shape {
-                histogram: vec![0; HISTORY_END + 1],
+                histogram: vec![0; HISTORY_END + 2],
+                windows: (0..=HISTORY_END).map(|_| WindowCount::default()).collect(),
                 ..Shape::default()
             },
             texture: Texture::default(),
@@ -134,6 +156,7 @@ impl Diagnostics {
 
     // Called in time order, once per channel of each complete FFT frame.
     pub fn observe(&mut self, channel: usize, power: &[f64]) {
+        let frame = self.total / self.usable.len() as u64;
         self.total += 1;
         let runs = &mut self.runs[channel];
         if self.cells.len() < 6_000 / CELL || self.rate as usize > CELL * FFT_SIZE {
@@ -143,19 +166,25 @@ impl Diagnostics {
         for (cell, pair) in self.cells.iter_mut().zip(self.bounds.windows(2)) {
             *cell = mean(&power[pair[0]..pair[1]]);
         }
-        let peak = self.cells.iter().copied().fold(0.0, f64::max);
-        // One-sided Blackman-Harris power, roughly -85 dBFS RMS.
-        if power.iter().sum::<f64>() < 0.129 * (FFT_SIZE as f64).powi(2) * 10f64.powf(-8.5) {
+        // Gate each task on the energy in its own analysis band. An isolated
+        // ultrasonic carrier must not amplify a tiny audible leak into evidence.
+        let floor = 0.129 * (FFT_SIZE as f64).powi(2) * 10f64.powf(-8.5); // ~ -85 dBFS RMS
+        let end = HISTORY_END.min(self.cells.len());
+        let audible_energy = power[..self.bounds[end]].iter().sum::<f64>();
+        if self.rate > 48_000 {
+            let upper = &power[self.bounds[end]..self.bounds[self.cells.len()]];
+            if audible_energy + upper.iter().sum::<f64>() >= floor {
+                let peak = self.cells.iter().copied().fold(0.0, f64::max);
+                for (edge, stats) in EDGES.iter().zip(&mut self.edges) {
+                    stats.observe(&self.cells, *edge / CELL, peak, frame);
+                }
+            }
+        }
+        if audible_energy < floor {
             self.quiet += 1;
             runs.fill(0);
             return;
         }
-        if self.rate > 48_000 {
-            for (edge, stats) in EDGES.iter().zip(&mut self.edges) {
-                stats.observe(&self.cells, *edge / CELL, peak);
-            }
-        }
-        let end = HISTORY_END.min(self.cells.len());
         let audible = &self.cells[..end];
         let peak = audible.iter().copied().fold(0.0, f64::max);
         // A tonal line or empty high band provides no reliable texture.
@@ -168,7 +197,7 @@ impl Diagnostics {
             return;
         }
         self.usable[channel] += 1;
-        self.shape.observe(&self.cells, peak);
+        self.shape.observe(&self.cells, peak, frame);
         self.texture.observe(audible, peak, runs);
     }
 
@@ -199,7 +228,8 @@ impl Diagnostics {
         let hole_fraction = ratio(t.holes as f64, t.tested);
         let low_fraction = ratio(t.low as f64, t.tested);
         let flatness = ratio(t.flatness, t.tiles);
-        let persistent = |share| support >= 4 && edge_share.unwrap_or_default() >= share;
+        let edge_windows = s.windows[bin].count;
+        let persistent = |share| edge_windows >= 4 && edge_share.unwrap_or_default() >= share;
         let shape = reason.is_none().then(|| persistent(0.10));
         let sparsity = if reason.is_none() {
             hole_fraction
@@ -221,6 +251,7 @@ impl Diagnostics {
             transitions: s.count,
             dominant_edge_hz: (support > 0).then_some(bin * CELL),
             edge_share,
+            edge_windows,
             mean_slope_db_per_khz: ratio(s.slope, s.count),
             mean_width_hz: ratio(s.width, s.count),
             mean_drop_db: ratio(s.drop, s.count),
@@ -242,7 +273,7 @@ impl Diagnostics {
             .map(|(stats, hz)| {
                 let reason = if self.rate <= 48_000 || self.cells.len() < hz / CELL + 10 {
                     Some("unobservable")
-                } else if stats.observed < MIN_WINDOWS {
+                } else if stats.windows.count < MIN_WINDOWS {
                     Some("insufficient_lower_band")
                 } else {
                     None
@@ -251,6 +282,7 @@ impl Diagnostics {
                     hz,
                     reason,
                     supported: stats.observed,
+                    supported_windows: stats.windows.count,
                     sharp: stats.sharp,
                     mean_drop_db: ratio(stats.drop, stats.observed),
                 }
@@ -282,7 +314,7 @@ impl Diagnostics {
 }
 
 impl Shape {
-    fn observe(&mut self, p: &[f64], peak: f64) {
+    fn observe(&mut self, p: &[f64], peak: f64, frame: u64) {
         // Look for a sustained step between two 500 Hz shoulders in the audible range.
         let end = HISTORY_END.min(p.len().saturating_sub(4));
         let mut best = None;
@@ -315,6 +347,10 @@ impl Shape {
             self.slope += db_drop(p[left], p[right]) * 1000.0 / width;
             if max_drop >= 20.0 && width <= 500.0 {
                 self.histogram[i] += 1;
+                // A vote supports each three-cell neighborhood containing i.
+                for center in i - 1..=(i + 1).min(HISTORY_END) {
+                    self.windows[center].record(frame);
+                }
             }
         }
     }
@@ -364,7 +400,7 @@ impl Texture {
 }
 
 impl EdgeStats {
-    fn observe(&mut self, p: &[f64], edge: usize, peak: f64) {
+    fn observe(&mut self, p: &[f64], edge: usize, peak: f64, frame: u64) {
         if p.len() < edge + 10 {
             return;
         }
@@ -374,6 +410,7 @@ impl EdgeStats {
         }
         let upper = mean(&p[edge + 2..edge + 10]);
         let drop = db_drop(lower, upper);
+        self.windows.record(frame);
         self.observed += 1;
         self.drop += drop;
         // Search just below Nyquist to allow for the resampler's transition band.
@@ -419,6 +456,32 @@ mod tests {
     }
 
     #[test]
+    fn report_the_last_edge_and_ignore_inaudible_leakage() {
+        let mut edge = Diagnostics::new(44_100, 1);
+        let mut ultrasound = Diagnostics::new(192_000, 1);
+        for _ in 0..5 {
+            edge.observe(
+                0,
+                &spectrum(44_100, |f| if f < 21_500 { 1.0 } else { 1e-8 }),
+            );
+            ultrasound.observe(
+                0,
+                &spectrum(192_000, |f| match f {
+                    60_000.. => 1.0,
+                    0..17_000 => 1e-18,
+                    _ => 1e-28,
+                }),
+            );
+        }
+        let h = edge.finish().lossy_history;
+        assert_eq!(h.dominant_edge_hz, Some(21_500));
+        assert_eq!(h.edge_windows, 5);
+        let d = ultrasound.finish();
+        assert_eq!(d.lossy_history.reason, Some("quiet_windows"));
+        assert_eq!(d.upsampling.candidate, None);
+    }
+
+    #[test]
     fn runs_are_channel_local_and_reset_after_quiet_gaps() {
         let mut d = Diagnostics::new(48_000, 2);
         let gap = spectrum(48_000, |hz| {
@@ -459,6 +522,33 @@ mod tests {
             let h = d.finish().lossy_history;
             assert_eq!(h.reason, Some(expected));
             assert_eq!((h.shape, h.sparsity, h.combined), (None, None, None));
+        }
+    }
+
+    #[test]
+    fn duplicating_channels_cannot_create_extra_time_windows() {
+        for channels in [1, 2, 6] {
+            let mut d = Diagnostics::new(44_100, channels);
+            let cliff = spectrum(44_100, |hz| if hz < 17_000 { 1.0 } else { 0.0 });
+            for _ in 0..3 {
+                for ch in 0..channels {
+                    d.observe(ch, &cliff);
+                }
+            }
+            let h = d.finish().lossy_history;
+            assert_eq!(h.edge_windows, 3);
+            assert_eq!(h.combined, Some(false));
+
+            let mut d = Diagnostics::new(96_000, channels);
+            let edge = spectrum(96_000, |hz| if hz < 22_000 { 1.0 } else { 0.0 });
+            for _ in 0..2 {
+                for ch in 0..channels {
+                    d.observe(ch, &edge);
+                }
+            }
+            let u = d.finish().upsampling;
+            assert_eq!(u.edges[0].supported_windows, 2);
+            assert_eq!(u.candidate, None);
         }
     }
 
