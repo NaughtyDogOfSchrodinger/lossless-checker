@@ -1,6 +1,6 @@
 //! `check-dsd` orchestration: file discovery, parallel per-file analysis, and reporting.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use rayon::prelude::*;
 use serde::Serialize;
 
+use crate::album::{self, Album};
 use crate::dsd::dff::DffReader;
 use crate::dsd::dsf::DsfReader;
 use crate::dsd::judge::{judge, DsdThresholds, DsdVerdict, VerdictStatus};
@@ -47,6 +48,7 @@ pub struct DsdCheckArgs {
 /// One file's outcome: a verdict (including the Unsupported status) or a parse failure.
 struct DsdOutcome {
     path: PathBuf,
+    review_path: PathBuf,
     result: Result<DsdVerdict, DsdError>,
 }
 
@@ -55,12 +57,18 @@ pub fn run_check_dsd(args: DsdCheckArgs) -> i32 {
     let lang = args.lang;
     let exts = [String::from("dsf"), String::from("dff")];
 
-    let mut files = Vec::new();
-    for p in &args.paths {
+    let paths = args.paths;
+    let multiple = paths.len() > 1;
+    let mut discovered = Vec::new();
+    for p in &paths {
         if p.is_dir() {
-            files.extend(crate::collect_audio_files(p, &exts));
+            let (found, errors) = crate::collect_audio_files(p, &exts);
+            discovered.extend(found);
+            for e in errors {
+                eprintln!("{}: {}: {}", lang.pick("遍历失败", "Traversal error"), p.join(e.path).display(), e.error);
+            }
         } else if p.is_file() && has_dsd_ext(p) {
-            files.push(p.clone());
+            discovered.push(p.clone());
         } else {
             eprintln!(
                 "{}: {}",
@@ -69,8 +77,17 @@ pub fn run_check_dsd(args: DsdCheckArgs) -> i32 {
             );
         }
     }
-    files.sort();
-    files.dedup();
+    // Identity is separate from the path used to open and report the file.
+    // Prefer a direct relative spelling when overlapping inputs supply several.
+    let mut files = BTreeMap::<PathBuf, PathBuf>::new();
+    for path in discovered {
+        let key = if multiple { identity(&path) } else { path.clone() };
+        files.entry(key).and_modify(|display| {
+            if spelling(&path) < spelling(display) {
+                display.clone_from(&path);
+            }
+        }).or_insert(path);
+    }
 
     if files.is_empty() {
         eprintln!("{}", lang.pick("未找到 .dsf / .dff 文件", "no .dsf / .dff files found"));
@@ -93,23 +110,38 @@ pub fn run_check_dsd(args: DsdCheckArgs) -> i32 {
     // frames sequentially. A lone file instead parallelizes its own frames to use the whole machine.
     let parallel_frames = total == 1;
     let mut outcomes: Vec<DsdOutcome> = files
-        .par_iter()
-        .map(|p| {
-            let result = analyze_one(p, fft_size, th, parallel_frames);
+        .into_par_iter()
+        .map(|(review_path, path)| {
+            let result = analyze_one(&path, fft_size, th, parallel_frames);
             let n = done.fetch_add(1, Ordering::Relaxed) + 1;
             if n % 10 == 0 || n == total {
                 eprint!("\r{} {n}/{total}", lang.pick("分析中…", "Analyzing…"));
                 let _ = io::stderr().flush();
             }
-            DsdOutcome { path: p.clone(), result }
+            DsdOutcome { path, review_path, result }
         })
         .collect();
     eprintln!();
     outcomes.sort_by(|a, b| a.path.cmp(&b.path));
 
-    let root = scan_root(&args.paths);
+    let root = if multiple { PathBuf::from(".") } else { scan_root(&paths) };
+    let albums = args.album_summary.then(|| {
+        let review_root = if multiple {
+            scan_root(&paths.iter().map(|p| identity(p)).collect::<Vec<_>>())
+        } else {
+            root.clone()
+        };
+        album::dsd(&review_root, outcomes.iter().map(|o| {
+            let hit = match &o.result {
+                Ok(v) if v.status == VerdictStatus::Pass => Some(false),
+                Ok(v) if v.status == VerdictStatus::Suspicious => Some(true),
+                _ => None,
+            };
+            (o.review_path.as_path(), hit)
+        }))
+    });
     if args.as_json {
-        match serde_json::to_string_pretty(&build_json(&outcomes)) {
+        match serde_json::to_string_pretty(&build_json(&outcomes, albums.as_deref())) {
             Ok(s) => println!("{s}"),
             Err(e) => {
                 eprintln!("{}: {e}", lang.pick("序列化 JSON 失败", "failed to serialize JSON"));
@@ -117,7 +149,7 @@ pub fn run_check_dsd(args: DsdCheckArgs) -> i32 {
             }
         }
     } else {
-        print!("{}", build_text(&root, &outcomes, args.album_summary, args.verbose, lang));
+        print!("{}", build_text(&root, &outcomes, albums.as_deref(), args.verbose, lang));
     }
     0
 }
@@ -129,18 +161,26 @@ fn has_dsd_ext(p: &Path) -> bool {
     )
 }
 
-/// Pick a display root: the single dir argument if given, else the common parent, else cwd-ish.
+// Resolve symlinks and parent components for identity only. On failure keep
+// the entry so the normal traversal and decoder error handling still applies.
+fn identity(path: &Path) -> PathBuf {
+    path.canonicalize()
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn spelling(path: &Path) -> (bool, usize, &Path) {
+    (path.is_absolute(), path.components().count(), path)
+}
+
+/// Compare all paths relative to a common root, including multi-directory scans.
 fn scan_root(paths: &[PathBuf]) -> PathBuf {
-    if paths.len() == 1 {
-        let p = &paths[0];
-        if p.is_dir() {
-            return p.clone();
-        }
-        if let Some(parent) = p.parent() {
-            return parent.to_path_buf();
-        }
-    }
-    PathBuf::from(".")
+    let Some(first) = paths.first() else { return PathBuf::from(".") };
+    let start = if first.is_dir() { first.as_path() } else { first.parent().unwrap_or(first) };
+    start.ancestors()
+        .find(|dir| !dir.as_os_str().is_empty() && paths.iter().all(|p| p.starts_with(dir)))
+        .unwrap_or(Path::new("."))
+        .to_path_buf()
 }
 
 // --- per-file analysis ---
@@ -364,10 +404,6 @@ fn status_icon(s: VerdictStatus) -> &'static str {
     }
 }
 
-fn album_key(root: &Path, path: &Path, lang: Lang) -> String {
-    crate::report::album_of(root, path, lang)
-}
-
 fn rel_display(root: &Path, path: &Path) -> String {
     path.strip_prefix(root).unwrap_or(path).to_string_lossy().into_owned()
 }
@@ -375,7 +411,7 @@ fn rel_display(root: &Path, path: &Path) -> String {
 fn build_text(
     root: &Path,
     outcomes: &[DsdOutcome],
-    album_summary: bool,
+    albums: Option<&[Album]>,
     verbose: bool,
     lang: Lang,
 ) -> String {
@@ -385,8 +421,6 @@ fn build_text(
     let mut errors: Vec<(&PathBuf, String)> = Vec::new();
     let mut suspicious: Vec<&DsdVerdict> = Vec::new();
     let mut all: Vec<&DsdVerdict> = Vec::new();
-    // album -> suspicious count
-    let mut albums: HashMap<String, usize> = HashMap::new();
 
     for o in outcomes {
         match &o.result {
@@ -397,7 +431,6 @@ fn build_text(
                     VerdictStatus::Suspicious => {
                         susp += 1;
                         suspicious.push(v);
-                        *albums.entry(album_key(root, &o.path, lang)).or_insert(0) += 1;
                     }
                     VerdictStatus::Unsupported => unsup += 1,
                 }
@@ -435,18 +468,8 @@ fn build_text(
         )
     );
 
-    if album_summary {
-        let _ = writeln!(s);
-        let _ = writeln!(s, "== {} ==", lang.pick("按专辑（🚩 数量降序）", "Albums (by 🚩 count, descending)"));
-        if albums.is_empty() {
-            let _ = writeln!(s, "  {}", lang.pick("（无可疑文件）", "(no suspicious files)"));
-        } else {
-            let mut ranked: Vec<(&String, &usize)> = albums.iter().collect();
-            ranked.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
-            for (name, count) in ranked {
-                let _ = writeln!(s, "  🚩{count:>3}  {name}");
-            }
-        }
+    if let Some(rows) = albums {
+        album::write_text(&mut s, rows, lang);
     }
 
     let _ = writeln!(s);
@@ -540,11 +563,13 @@ struct DsdErrorJson {
 struct DsdReportJson<'a> {
     scanned: usize,
     summary: DsdSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    albums: Option<&'a [Album]>,
     results: Vec<&'a DsdVerdict>,
     errors: Vec<DsdErrorJson>,
 }
 
-fn build_json(outcomes: &[DsdOutcome]) -> DsdReportJson<'_> {
+fn build_json<'a>(outcomes: &'a [DsdOutcome], albums: Option<&'a [Album]>) -> DsdReportJson<'a> {
     let mut summary = DsdSummary { pass: 0, suspicious: 0, unsupported: 0, error: 0 };
     let mut results = Vec::new();
     let mut errors = Vec::new();
@@ -569,7 +594,7 @@ fn build_json(outcomes: &[DsdOutcome]) -> DsdReportJson<'_> {
         }
     }
 
-    DsdReportJson { scanned: outcomes.len(), summary, results, errors }
+    DsdReportJson { scanned: outcomes.len(), summary, albums, results, errors }
 }
 
 #[cfg(test)]
@@ -577,7 +602,6 @@ mod tests {
     use super::*;
     use crate::dsd::judge::DsdFlag;
     use std::f32::consts::PI;
-    use std::io::Write as _;
 
     const SR: u32 = 2_822_400; // DSD64
     const BLOCK: u32 = 4096; // bytes/channel/group

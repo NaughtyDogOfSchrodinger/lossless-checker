@@ -1,0 +1,19 @@
+{
+  "cli": "lossprint 1.1.0",
+  "binary_sha256": "e9f93bd2617e3292940f26d485d5f095d7d511c9c52f76d6e6904705d4e2542c",
+  "binary_bytes": 27006608,
+  "machine": "arm64",
+  "system": "Darwin",
+  "jobs": 1,
+  "model": "1.0",
+  "threshold": 0.5,
+  "manifest_sha256": "97feade337bea6990e5b458a6f513202849fd2ca91acc25207c120cf83ce59d2",
+  "file_counts": {
+    "ok": 247,
+    "other_task": 26
+  },
+  "elapsed_seconds": 81.43974895798601,
+  "scored_seconds": 3582.02,
+  "realtime": 43.98368175039353,
+  "peak_rss_bytes": 1015005184
+}

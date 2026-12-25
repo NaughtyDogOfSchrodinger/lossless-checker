@@ -1,0 +1,9 @@
+{
+  "seconds": 26.0656106180395,
+  "audio_seconds": 3581.5,
+  "realtime": 137.40326487963853,
+  "peak_rss_bytes": 238764032,
+  "manifest_sha256": "97feade337bea6990e5b458a6f513202849fd2ca91acc25207c120cf83ce59d2",
+  "jobs": 1,
+  "libsndfile": "1.2.2"
+}

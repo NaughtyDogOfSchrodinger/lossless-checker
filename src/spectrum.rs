@@ -5,10 +5,16 @@
 //! energy lives well above the CD Nyquist — the empty-HF / fake-hi-res signal), and
 //! `detect_holes` (AAC/Vorbis-style notches below the cutoff; report-only).
 
-use realfft::RealFftPlanner;
+use std::sync::{Arc, OnceLock};
+
+use realfft::num_complex::Complex;
+use realfft::{RealFftPlanner, RealToComplex};
+use serde::Serialize;
+
+use crate::diagnostics::{DiagnosticReport, Diagnostics};
 
 /// FFT window size. Frequency resolution = sample_rate / FFT_SIZE (~5-6 Hz/bin @44.1k).
-const FFT_SIZE: usize = 8192;
+pub const FFT_SIZE: usize = 8192;
 /// Moving-average window (in bins) applied to the power spectrum so isolated bins don't
 /// trip the detectors.
 const SMOOTH_WIN: usize = 9;
@@ -38,6 +44,8 @@ pub struct SpectralFeatures {
     /// Only set for declared rate > 48k: loudest energy in [CD_NYQUIST..nyquist] relative
     /// to the spectral peak, in dB. Very negative => the hi-res band is empty.
     pub hires_ext_db: Option<f32>,
+    pub stereo: Option<StereoFeatures>,
+    pub diagnostics: Option<Box<DiagnosticReport>>,
 }
 
 /// Detection options. `peak_db = Some(db)` selects the default peak-relative cutoff
@@ -45,90 +53,227 @@ pub struct SpectralFeatures {
 pub struct SpectrumOpts {
     pub peak_db: Option<f64>,
     pub threshold_mult: f64,
+    pub diagnostics: bool,
 }
 
-/// Analyze mono PCM and extract the spectral features.
-pub fn analyze(samples: &[f32], sample_rate: u32, opts: SpectrumOpts) -> SpectralFeatures {
-    let nyquist = sample_rate as f32 / 2.0;
+/// Power and correlation are descriptive. Neither changes the verdict.
+#[derive(Serialize)]
+pub struct StereoFeatures {
+    pub bands: Vec<StereoBand>,
+}
 
-    // Too short to analyze meaningfully — report full-band and no anomalies.
-    if samples.len() < FFT_SIZE {
-        return SpectralFeatures {
-            cutoff_hz: nyquist,
-            holes: Vec::new(),
-            hires_ext_db: None,
-        };
+#[derive(Serialize)]
+pub struct StereoBand {
+    pub low_hz: u32,
+    pub high_hz: u32,
+    pub correlation: Option<f64>,
+    pub mid_share: Option<f64>,
+    pub side_share: Option<f64>,
+    pub reason: Option<&'static str>,
+}
+
+const BINS: usize = FFT_SIZE / 2;
+
+/// For stereo, retain L until the same frame of R arrives. Accumulate the
+/// signed real cross-spectrum so that out-of-phase highs remain detectable.
+struct StereoPower {
+    left: Vec<Complex<f32>>,
+    cross: Vec<f64>,
+    dual_mono: bool,
+}
+
+impl StereoPower {
+    fn new() -> Self {
+        Self {
+            left: vec![Complex::default(); BINS],
+            cross: vec![0.0; BINS],
+            dual_mono: true,
+        }
     }
 
-    let (energy, window_count) = avg_power_spectrum(samples);
-    if window_count == 0 {
-        return SpectralFeatures {
-            cutoff_hz: nyquist,
-            holes: Vec::new(),
-            hires_ext_db: None,
-        };
+    fn observe(&mut self, channel: usize, bins: &[Complex<f32>]) {
+        if channel == 0 {
+            self.left.copy_from_slice(bins);
+        } else {
+            for ((sum, l), r) in self.cross.iter_mut().zip(&self.left).zip(bins) {
+                *sum += (l.re * r.re + l.im * r.im) as f64;
+            }
+            self.dual_mono &= self.left == bins;
+        }
     }
 
-    let bin_hz = nyquist / (FFT_SIZE as f32 / 2.0);
-    let smooth = smooth_spectrum(&energy);
-
-    let cutoff_hz = detect_cutoff(&energy, &smooth, bin_hz, nyquist, &opts);
-    let hires_ext_db = if sample_rate > 48_000 {
-        hires_extension_db(&smooth, bin_hz, nyquist)
-    } else {
-        None
-    };
-    let holes = detect_holes(&smooth, bin_hz, cutoff_hz);
-
-    SpectralFeatures {
-        cutoff_hz,
-        holes,
-        hires_ext_db,
+    fn finish(self, sums: &[Vec<f64>], rate: u32) -> StereoFeatures {
+        let total: f64 = sums.iter().flatten().sum();
+        let mut bands = Vec::new();
+        let mut low_hz = 0;
+        let mut lo = 0;
+        for edge in [4_000, 12_000, 16_000, 20_000, 24_000, rate / 2] {
+            let high_hz = edge.min(rate / 2);
+            let hi = if high_hz == rate / 2 {
+                BINS
+            } else {
+                (high_hz as usize * FFT_SIZE).div_ceil(rate as usize)
+            };
+            let l: f64 = sums[0][lo..hi].iter().sum();
+            let r: f64 = sums[1][lo..hi].iter().sum();
+            let cross: f64 = self.cross[lo..hi].iter().sum();
+            // Suppress unstable normalized quantities for bands 80 dB below
+            // total power or with a >20 dB channel imbalance.
+            let reason = if self.dual_mono {
+                Some("dual_mono")
+            } else if l + r <= total * 1e-8 {
+                Some("weak_band")
+            } else if l.min(r) < l.max(r) * 0.01 {
+                Some("panned")
+            } else {
+                None
+            };
+            // |L ± R|² = |L|² + |R|² ± 2 Re(L R*). Normalize by M + S power.
+            let mid_share = reason
+                .is_none()
+                .then(|| (0.5 + cross / (l + r)).clamp(0.0, 1.0));
+            bands.push(StereoBand {
+                low_hz,
+                high_hz,
+                correlation: reason
+                    .is_none()
+                    .then(|| (cross / (l * r).sqrt()).clamp(-1.0, 1.0)),
+                mid_share,
+                side_share: mid_share.map(|m| 1.0 - m),
+                reason,
+            });
+            if hi == BINS {
+                break;
+            }
+            lo = hi;
+            low_hz = high_hz;
+        }
+        StereoFeatures { bands }
     }
 }
 
-/// Windowed FFT over the whole signal, accumulating an averaged power spectrum.
-///
-/// We deliberately process the entire track (no early stop): many songs open with a quiet
-/// intro and only bring in high-frequency content — cymbals, percussion — later. Sampling
-/// just the intro underestimates the cutoff and produces false positives. Throughput comes
-/// from parallelism across files instead.
-fn avg_power_spectrum(samples: &[f32]) -> (Vec<f64>, u64) {
-    let mut planner = RealFftPlanner::<f32>::new();
-    let fft = planner.plan_fft_forward(FFT_SIZE);
-    // Reusable scratch buffers: real-to-complex emits FFT_SIZE/2 + 1 bins.
-    let mut input = fft.make_input_vec();
-    let mut spectrum = fft.make_output_vec();
+/// Immutable plan shared among files and Rayon workers. Scratch and the
+/// pending interleaved frame belong to the file being scanned.
+struct Plan {
+    fft: Arc<dyn RealToComplex<f32>>,
+    window: Vec<f32>,
+}
 
-    let mut energy = vec![0.0f64; FFT_SIZE / 2];
-    let mut window_count = 0u64;
+pub struct Spectrum {
+    rate: u32,
+    plan: &'static Plan,
+    pending: Vec<f32>,
+    input: Vec<f32>,
+    output: Vec<Complex<f32>>,
+    scratch: Vec<Complex<f32>>,
+    windows: u64,
+    sums: Vec<Vec<f64>>,
+    stereo: Option<StereoPower>,
+    diagnostics: Option<Diagnostics>,
+    power: Vec<f64>,
+}
 
-    // Precompute the window once; the hot loop is just a table lookup per sample.
-    let window = blackman_harris(FFT_SIZE);
-
-    let hop = FFT_SIZE; // no overlap; good enough and fast
-    let mut pos = 0;
-    while pos + FFT_SIZE <= samples.len() {
-        for (dst, (&s, &w)) in input.iter_mut().zip(samples[pos..pos + FFT_SIZE].iter().zip(&window))
-        {
-            *dst = s * w;
+impl Spectrum {
+    pub fn new(rate: u32, channels: usize, diagnostics: bool) -> Self {
+        static PLAN: OnceLock<Plan> = OnceLock::new();
+        let plan = PLAN.get_or_init(|| Plan {
+            fft: RealFftPlanner::new().plan_fft_forward(FFT_SIZE),
+            window: blackman_harris(FFT_SIZE),
+        });
+        Self {
+            rate,
+            plan,
+            pending: Vec::with_capacity(FFT_SIZE * channels),
+            input: plan.fft.make_input_vec(),
+            output: plan.fft.make_output_vec(),
+            scratch: plan.fft.make_scratch_vec(),
+            windows: 0,
+            sums: vec![vec![0.0; BINS]; channels],
+            stereo: (channels == 2).then(StereoPower::new),
+            diagnostics: diagnostics.then(|| Diagnostics::new(rate, channels)),
+            power: vec![0.0; BINS],
         }
-
-        fft.process(&mut input, &mut spectrum).expect("FFT input/output sizes match");
-
-        for (i, c) in spectrum.iter().take(FFT_SIZE / 2).enumerate() {
-            energy[i] += c.norm_sqr() as f64;
-        }
-        window_count += 1;
-        pos += hop;
     }
 
-    if window_count > 0 {
-        for e in energy.iter_mut() {
-            *e /= window_count as f64;
+    /// Blocks can have arbitrary lengths. Only full non-overlapping windows
+    /// are transformed. The final incomplete window is discarded at EOF.
+    pub fn push(&mut self, mut samples: &[f32]) {
+        let size = self.sums.len() * FFT_SIZE;
+        while !samples.is_empty() {
+            let n = (size - self.pending.len()).min(samples.len());
+            self.pending.extend_from_slice(&samples[..n]);
+            samples = &samples[n..];
+            if self.pending.len() == size {
+                self.transform();
+                self.pending.clear();
+            }
         }
     }
-    (energy, window_count)
+
+    fn transform(&mut self) {
+        let channels = self.sums.len();
+        for (ch, sums) in self.sums.iter_mut().enumerate() {
+            let samples = self.pending[ch..].iter().step_by(channels);
+            for ((dst, x), w) in self.input.iter_mut().zip(samples).zip(&self.plan.window) {
+                *dst = x * w;
+            }
+            self.plan
+                .fft
+                .process_with_scratch(&mut self.input, &mut self.output, &mut self.scratch)
+                .expect("FFT input/output sizes match");
+            // Preserve the original bin convention [0, Nyquist).
+            let bins = &self.output[..BINS];
+            for ((sum, power), c) in sums.iter_mut().zip(&mut self.power).zip(bins) {
+                *power = c.norm_sqr() as f64;
+                *sum += *power;
+            }
+            if let Some(stereo) = &mut self.stereo {
+                stereo.observe(ch, bins);
+            }
+            if let Some(diagnostics) = &mut self.diagnostics {
+                diagnostics.observe(ch, &self.power);
+            }
+        }
+        self.windows += 1;
+    }
+
+    pub fn finish(self, opts: SpectrumOpts) -> Result<SpectralFeatures, &'static str> {
+        if self.windows == 0 {
+            return Err("too_short");
+        }
+        let mut energy = vec![0.0; BINS];
+        for sums in &self.sums {
+            for (e, sum) in energy.iter_mut().zip(sums) {
+                *e += sum;
+            }
+        }
+        for e in &mut energy {
+            *e /= self.windows as f64 * self.sums.len() as f64;
+        }
+        if energy.iter().any(|e| !e.is_finite()) {
+            return Err("invalid_spectrum");
+        }
+        if energy.iter().all(|&e| e == 0.0) {
+            return Err("silence");
+        }
+        let bin_hz = self.rate as f32 / FFT_SIZE as f32;
+        let smooth = smooth_spectrum(&energy);
+        let cutoff_hz = detect_cutoff(&energy, &smooth, bin_hz, &opts);
+        let hires_ext_db = if self.rate > 48_000 {
+            let nyquist = self.rate as f32 / 2.0;
+            Some(hires_extension_db(&smooth, bin_hz, nyquist).ok_or("hires_band_unobservable")?)
+        } else {
+            None
+        };
+
+        Ok(SpectralFeatures {
+            cutoff_hz,
+            holes: detect_holes(&smooth, bin_hz, cutoff_hz),
+            hires_ext_db,
+            stereo: self.stereo.map(|s| s.finish(&self.sums, self.rate)),
+            diagnostics: self.diagnostics.map(Diagnostics::finish).map(Box::new),
+        })
+    }
 }
 
 /// 4-term Blackman-Harris window of length `n` (periodic form, divisor `n`).
@@ -173,20 +318,11 @@ fn smooth_spectrum(energy: &[f64]) -> Vec<f64> {
 /// Legacy (noise-floor, `--noise-floor`): references the cutoff against the top-band noise
 /// floor times a multiplier. Kept for comparison; it false-negatives on clean cuts of
 /// weak-HF (orchestral/vocal) content.
-fn detect_cutoff(
-    energy: &[f64],
-    smooth: &[f64],
-    bin_hz: f32,
-    nyquist: f32,
-    opts: &SpectrumOpts,
-) -> f32 {
+fn detect_cutoff(energy: &[f64], smooth: &[f64], bin_hz: f32, opts: &SpectrumOpts) -> f32 {
     let half = energy.len();
 
     if let Some(db) = opts.peak_db {
         let peak = smooth.iter().cloned().fold(0.0f64, f64::max);
-        if peak <= 0.0 {
-            return nyquist;
-        }
         let thresh = peak * 10f64.powf(-db / 10.0); // dB below peak, in power
         let mut cutoff_bin = 0usize;
         for i in (0..half).rev() {
@@ -231,7 +367,10 @@ fn hires_extension_db(smooth: &[f64], bin_hz: f32, nyquist: f32) -> Option<f32> 
     if lo_bin >= hi_bin {
         return None;
     }
-    let band_max = smooth[lo_bin..hi_bin].iter().cloned().fold(0.0f64, f64::max);
+    let band_max = smooth[lo_bin..hi_bin]
+        .iter()
+        .cloned()
+        .fold(0.0f64, f64::max);
     if band_max <= 0.0 {
         return Some(-120.0);
     }
@@ -340,18 +479,152 @@ mod tests {
             *s /= peak;
         }
 
-        let feat = analyze(
-            &samples,
-            SR,
-            SpectrumOpts { peak_db: Some(40.0), threshold_mult: 10.0 },
-        );
+        let mut spectrum = Spectrum::new(SR, 1, false);
+        spectrum.push(&samples);
+        let feat = spectrum
+            .finish(SpectrumOpts {
+                peak_db: Some(40.0),
+                threshold_mult: 10.0,
+                diagnostics: false,
+            })
+            .unwrap();
 
         let nyquist = SR as f32 / 2.0;
-        assert!(feat.cutoff_hz < nyquist - 2_000.0, "cutoff not detected: {}", feat.cutoff_hz);
+        assert!(
+            feat.cutoff_hz < nyquist - 2_000.0,
+            "cutoff not detected: {}",
+            feat.cutoff_hz
+        );
         assert!(
             (feat.cutoff_hz - CUT_HZ).abs() < 2_000.0,
             "cutoff off target: {} (want ~{CUT_HZ})",
             feat.cutoff_hz
         );
+    }
+
+    const RATE: u32 = 44_100;
+
+    fn options() -> SpectrumOpts {
+        SpectrumOpts {
+            peak_db: Some(65.0),
+            threshold_mult: 10.0,
+            diagnostics: false,
+        }
+    }
+
+    fn tones(i: usize) -> (f32, f32) {
+        let phase = std::f64::consts::TAU * i as f64 / RATE as f64;
+        (
+            (phase * 1000.0).sin() as f32 * 0.5,
+            (phase * 20500.0).sin() as f32 * 0.25,
+        )
+    }
+
+    #[test]
+    fn arbitrary_packet_boundaries_and_tail_preserve_each_power_sum() {
+        let samples: Vec<f32> = (0..FFT_SIZE * 7 + 391)
+            .flat_map(|i| {
+                let (low, high) = tones(i);
+                [low + high, low - high]
+            })
+            .collect();
+        let mut reference = Spectrum::new(RATE, 2, false);
+        reference.push(&samples[..7 * FFT_SIZE * 2]);
+
+        let mut stream = Spectrum::new(RATE, 2, false);
+        let capacity = stream.pending.capacity();
+        let mut rest = samples.as_slice();
+        // Includes splits within an interleaved frame and within a single FFT window.
+        for n in [1, 37, 8192, 3, 40961, 512, 93].into_iter().cycle() {
+            let (chunk, next) = rest.split_at(n.min(rest.len()));
+            stream.push(chunk);
+            assert_eq!(stream.pending.capacity(), capacity);
+            rest = next;
+            if rest.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(stream.windows, 7);
+        assert_eq!(stream.pending.len(), 2 * 391);
+        assert_eq!(stream.sums, reference.sums);
+        assert_eq!(
+            stream.stereo.unwrap().cross,
+            reference.stereo.unwrap().cross
+        );
+    }
+
+    #[test]
+    fn quiet_intro_and_incomplete_last_window() {
+        let mut stream = Spectrum::new(RATE, 2, false);
+        let mut short = Spectrum::new(RATE, 2, false);
+        let silence = vec![0.0; FFT_SIZE * 2];
+        for _ in 0..25 {
+            stream.push(&silence);
+        }
+        short.push(&silence);
+        let burst: Vec<f32> = (0..FFT_SIZE)
+            .flat_map(|i| {
+                let (low, high) = tones(i);
+                [low + high, low - high]
+            })
+            .collect();
+        stream.push(&burst);
+        short.push(&burst[..burst.len() - 2]);
+        assert!(stream.finish(options()).unwrap().cutoff_hz > 20_500.0);
+        assert!(matches!(short.finish(options()), Err("silence")));
+    }
+
+    #[test]
+    fn band_guards_leave_the_cutoff_independent_of_stereo_statistics() {
+        for (scale, reason) in [
+            (1.0, Some("dual_mono")),
+            (0.01, Some("panned")),
+            (0.9, None),
+        ] {
+            let mut stream = Spectrum::new(RATE, 2, false);
+            for i in 0..FFT_SIZE {
+                let (low, high) = tones(i);
+                stream.push(&[low + high, scale * (low + high)]);
+            }
+            let features = stream.finish(options()).unwrap();
+            assert!(features.cutoff_hz > 20_500.0);
+            let stereo = features.stereo.unwrap();
+            let hi = stereo.bands.last().unwrap();
+            assert_eq!(hi.reason, reason);
+            if reason.is_some() {
+                assert!(
+                    hi.correlation.is_none() && hi.mid_share.is_none() && hi.side_share.is_none()
+                );
+            } else {
+                assert!(hi.correlation.unwrap() > 0.999);
+                assert_eq!(stereo.bands[1].reason, Some("weak_band"));
+            }
+        }
+    }
+
+    #[test]
+    fn negligible_opposing_highs_cannot_produce_a_correlation() {
+        let mut stream = Spectrum::new(RATE, 2, false);
+        for i in 0..FFT_SIZE {
+            let (low, high) = tones(i);
+            stream.push(&[low + high * 1e-5, low - high * 1e-5]);
+        }
+        let stereo = stream.finish(options()).unwrap().stereo.unwrap();
+        let high = stereo.bands.last().unwrap();
+        assert_eq!(high.reason, Some("weak_band"));
+        assert!(
+            high.correlation.is_none() && high.mid_share.is_none() && high.side_share.is_none()
+        );
+    }
+
+    #[test]
+    fn more_than_two_channels_preserve_highs_without_assuming_a_stereo_pair() {
+        let mut stream = Spectrum::new(RATE, 3, false);
+        for i in 0..FFT_SIZE {
+            let (low, high) = tones(i);
+            stream.push(&[low, high, -high]);
+        }
+        let features = stream.finish(options()).unwrap();
+        assert!(features.cutoff_hz > 20_500.0 && features.stereo.is_none());
     }
 }

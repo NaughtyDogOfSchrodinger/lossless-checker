@@ -37,7 +37,10 @@ remain current. Research tasks can finish with a documented decision to drop a d
 ## First experiment
 
 The [paired pilot and frozen baseline](benchmark/README.md) include all per-file
-results and commands to reproduce the measurements locally.
+results and commands to reproduce the measurements locally. The [lossprint
+comparison](benchmark/lossprint/README.md) supports keeping that CLI optional.
+It detected all 65 high-rate round trips on this small holdout, but missed 12 of
+13 MP3 320 round trips after low-pass filtering.
 
 Freeze the [current classifier](https://github.com/NaughtyDogOfSchrodinger/lossless-checker/blob/29d1480b126a060c08f94f95594bcad7394e802d/src/verdict.rs#L78-L100)
 and compare it with [lossprint](https://github.com/maxdjohnson/lossprint) on the **same files**.
@@ -80,24 +83,20 @@ These are proposed targets in **percentage points**, relative to the frozen base
 If uncertainty is too wide to support the decision or a key subgroup regresses, keep the
 candidate optional. Publish the trade-offs and the sample gaps.
 
-## Independent DSP work
+## P1 results
 
-**Preserve channel evidence.** [Waveform averaging](./src/decode.rs) can cancel a high-frequency
-component present in both channels with opposite polarity. Test a 1 kHz common tone plus a
-20.5 kHz tone with either polarity. Accumulate per-channel powers across decoder blocks and
-verify that changing block boundaries preserves results. Evaluate mid/side energy and correlation
-only where stereo evidence is informative. Natural mono and heavily panned mixes need controls.
-
-**Measure local structure.** Extend [spectral analysis](./src/spectrum.rs) with transition width,
-slope, persistence of cutoff edges and the duration and area of low-energy regions. Compare each
-feature with natural roll-off and deliberate low-pass controls. For Hi-Res, test observable edges
-near 22.05, 24 and 48 kHz against the current 28 kHz and −70 dB rules. Include native high-rate,
-upsampled and transcoded-then-upsampled material. Ultrasonic noise alone cannot establish origin.
-
-**Look for codec-specific traces.** Start with [AAC quantization residuals](https://aes.org/publications/elibrary/elibrary-page/?id=19892)
-across candidate frame offsets and window types. MP3 needs its own hybrid filter bank. Compare
-candidate frame periods with off-grid controls, musical rhythms and tones. Measure sensitivity to
-trimming, gain, resampling and high-frequency enhancement. Record when a trace disappears.
+- [Channel analysis](benchmark/stream/README.md) retains the 20.5 kHz signal
+  with either polarity. One- and ten-minute WAVs used the same peak RSS.
+  Power averaging changes some cutoffs and costs throughput.
+- [Time-frequency comparisons](benchmark/time_frequency/README.md) support
+  keeping history and resampling signals behind `check --diagnostics`. The
+  gain on the published holdout has a wide uncertainty interval. Sharp
+  filters alone still trigger false alerts.
+- [AAC and MP3 probes](benchmark/codecs/README.md) remain offline. Postprocessing
+  can erase the signals. They add no high-rate hits to the lossprint reference
+  on this pilot. Use fresh masters before deciding on integration.
+- [Album review](README.md#album-review) ranks comparable evidence for PCM
+  and DSD. The grouping and review order leave per-track results unchanged.
 
 ## Reporting and rollout
 

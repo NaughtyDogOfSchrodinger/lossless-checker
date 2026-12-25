@@ -1,23 +1,13 @@
-// Fake-lossless detector — analyze one file or a whole library to flag audio that is not the
-// genuine lossless it claims to be.
+// Stream PCM into per-channel spectra. The default classifier flags limited
+// bandwidth for review. Short-time diagnostics estimate prior compression
+// and resampling independently. Neither measurement establishes provenance.
 //
-// Three signals, all derived from the decoded PCM (the file's container/metadata is never
-// trusted):
-//   1. High-frequency cutoff cliff — lossy transcodes (MP3/AAC) low-pass at a fixed Hz, leaving
-//      almost no energy above it. Genuine lossless extends naturally toward ~20kHz.
-//   2. Sample-rate authenticity — a hi-res (>48k) file whose real content walls at the CD
-//      Nyquist (~22kHz) is CD/lossy material upsampled into a hi-res container.
-//   3. Spectral holes — AAC/Vorbis-style notches (report-only; too false-positive-prone to judge on).
-//
-// This is a heuristic (classical/vocal/old recordings naturally have little HF and may false-
-// positive); its value is batch-flagging the highly suspicious. It is strictly read-only.
-//
-// Two subcommands:
-//   `check`     — the PCM fake-lossless detector above (FLAC/ALAC/WAV/…). DSD is not handled here.
-//   `check-dsd` — native DSD authenticity check: parses .dsf/.dff itself, measures the noise-shaping
-//                 spectrum of the raw 1-bit stream (no ffmpeg). See `mod dsd`.
+// Native DSD analysis and spectrum export operate on the raw 1-bit streams.
 
+mod album;
+mod check;
 mod decode;
+mod diagnostics;
 mod dsd;
 mod i18n;
 mod output;
@@ -33,13 +23,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use clap::{Parser, Subcommand, ValueEnum};
 use rayon::prelude::*;
 
-use decode::decode_audio;
+use check::{analyze_file, Outcome};
 use dsd::judge::DsdThresholds;
 use dsd::{run_check_dsd, run_export_spectrum, ChannelSel, DsdCheckArgs, ExportArgs};
 use i18n::Lang;
-use report::{build_json, build_text_report, Outcome};
+use report::{build_json, build_single_report, build_text_report, TraversalError};
 use spectrum::SpectrumOpts;
-use verdict::{classify, Analysis};
 
 #[derive(Parser)]
 #[command(name = "lossless-checker")]
@@ -70,6 +59,10 @@ struct CheckArgs {
     #[arg(long, default_value_t = 65.0)]
     peak_db: f64,
 
+    /// Report experimental window texture and resampling edges without changing the verdict.
+    #[arg(long)]
+    diagnostics: bool,
+
     /// Use the legacy noise-floor detection method (with --threshold) instead of peak-relative.
     #[arg(long)]
     noise_floor: bool,
@@ -78,16 +71,15 @@ struct CheckArgs {
     #[arg(long, default_value_t = 10.0)]
     threshold: f64,
 
-    /// Write the text report to a new file instead of stdout (directory scan only)
+    /// Write the text report to a new file instead of stdout
     #[arg(long)]
     report: Option<PathBuf>,
 
-    /// Also write a JSON report to a new file (directory scan only)
+    /// Also write a JSON report to a new file
     #[arg(long)]
     json: Option<PathBuf>,
 
-    /// Comma-separated extensions to scan (lossless/PCM containers; mp3 etc. are pointless here, and
-    /// DSD goes through the `check-dsd` subcommand)
+    /// Comma-separated extensions for directory scans. Codec identity comes from the audio track.
     #[arg(long, default_value = "flac,wav,m4a,aif,aiff,caf,alac")]
     ext: String,
 
@@ -137,7 +129,7 @@ struct CheckDsdArgs {
     #[arg(long, value_enum, default_value = "text")]
     format: OutputFormat,
 
-    /// Also print a per-album aggregation
+    /// Include per-album evidence in text or JSON output
     #[arg(long)]
     album_summary: bool,
 
@@ -195,29 +187,25 @@ fn run_check(cli: CheckArgs) {
             .build_global();
     }
 
-    // None = legacy noise-floor method (with --threshold); Some(db) = peak-relative (default).
-    let peak_db = if cli.noise_floor { None } else { Some(cli.peak_db) };
-
-    if cli.path.is_file() {
-        // --report / --json only apply to directory scans; warn rather than silently drop them.
-        if cli.report.is_some() || cli.json.is_some() {
-            eprintln!(
-                "{}",
-                cli.lang.pick(
-                    "提示：--report / --json 仅用于目录扫描，单文件模式下已忽略。",
-                    "Note: --report / --json apply to directory scans only; ignored in single-file mode."
-                )
-            );
-        }
-        run_single(&cli.path, cli.threshold, peak_db, cli.lang);
+    let single = cli.path.is_file();
+    let (outcomes, traversal) = if single {
+        (vec![analyze_file(&cli.path, opts(&cli))], Vec::new())
     } else if cli.path.is_dir() {
-        run_batch(&cli);
+        run_batch(&cli)
     } else {
         eprintln!(
             "{}: {}",
             cli.lang.pick("路径不存在或无法访问", "path does not exist or is not accessible"),
             cli.path.display()
         );
+        exit(1);
+    };
+
+    if let Err(e) = write_reports(&cli, &outcomes, &traversal, single) {
+        eprintln!("{}: {e}", cli.lang.pick("写入报告失败，请使用不同的新文件名", "failed to write reports, use distinct new files"));
+        exit(1);
+    }
+    if !traversal.is_empty() || (single && outcomes[0].state.error().is_some()) {
         exit(1);
     }
 }
@@ -281,100 +269,16 @@ fn run_export(cli: ExportSpectrumArgs) {
 }
 
 /// Build the detection options from CLI knobs.
-fn opts(threshold: f64, peak_db: Option<f64>) -> SpectrumOpts {
+fn opts(cli: &CheckArgs) -> SpectrumOpts {
     SpectrumOpts {
-        peak_db,
-        threshold_mult: threshold,
+        peak_db: if cli.noise_floor { None } else { Some(cli.peak_db) },
+        threshold_mult: cli.threshold,
+        diagnostics: cli.diagnostics,
     }
 }
 
-/// Single-file mode: print the detailed per-file verdict.
-fn run_single(path: &Path, threshold: f64, peak_db: Option<f64>, lang: Lang) {
-    let decoded = match decode_audio(path, lang) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("{}: {e}", lang.pick("解码失败", "decode failed"));
-            exit(1);
-        }
-    };
-
-    if decoded.samples.is_empty() {
-        eprintln!("{}", lang.pick("没有解码出任何采样", "no samples were decoded"));
-        exit(1);
-    }
-
-    let features = spectrum::analyze(
-        &decoded.samples,
-        decoded.sample_rate,
-        opts(threshold, peak_db),
-    );
-    let nyquist = decoded.sample_rate as f32 / 2.0;
-    let ratio = if nyquist > 0.0 {
-        features.cutoff_hz / nyquist
-    } else {
-        0.0
-    };
-    let verdict = classify(&features, decoded.sample_rate);
-
-    println!("{}: {}", lang.pick("文件", "File"), path.display());
-    println!("{}: {}", lang.pick("格式", "Format"), decoded.format_label);
-    println!("{}: {} Hz", lang.pick("采样率", "Sample rate"), decoded.sample_rate);
-    println!("{}: {}", lang.pick("采样总数", "Total samples"), decoded.samples.len());
-    println!("{}: {:.0} Hz", lang.pick("奈奎斯特频率", "Nyquist frequency"), nyquist);
-    println!(
-        "{}: {:.0} Hz ({:.1}% of Nyquist)",
-        lang.pick("估计高频截止", "Estimated HF cutoff"),
-        features.cutoff_hz,
-        ratio * 100.0
-    );
-    if let Some(db) = features.hires_ext_db {
-        println!(
-            "{}: {db:.1} dB ({})",
-            lang.pick("高频延伸(>26kHz)", "HF extension (>26kHz)"),
-            lang.pick("相对频谱峰值；越低代表高频越空", "relative to spectral peak; lower = emptier highs")
-        );
-    }
-    if features.holes.is_empty() {
-        println!("{}", lang.pick("频谱空洞: 无明显空洞", "Spectral holes: none significant"));
-    } else {
-        println!(
-            "{}: {} {}",
-            lang.pick("频谱空洞", "Spectral holes"),
-            features.holes.len(),
-            lang.pick("处（仅供参考，不影响判定）", "(informational only, does not affect the verdict)")
-        );
-        for h in &features.holes {
-            match lang {
-                Lang::Zh => {
-                    println!("  - {:.0}-{:.0} Hz（深约 {:.0} dB）", h.low_hz, h.high_hz, h.depth_db)
-                }
-                Lang::En => {
-                    println!("  - {:.0}-{:.0} Hz (~{:.0} dB deep)", h.low_hz, h.high_hz, h.depth_db)
-                }
-            }
-        }
-    }
-    println!();
-    println!("{}: {}", lang.pick("判断", "Verdict"), verdict.sentence(lang));
-    println!();
-    println!(
-        "{}",
-        lang.pick(
-            "（提示：古典乐、人声、老录音本身高频能量就少，可能误报；",
-            "(Note: classical, vocal and old recordings naturally have little HF and may false-positive;"
-        )
-    );
-    println!(
-        "{}",
-        lang.pick(
-            "  建议对可疑文件用 Spek 等工具看一眼频谱图再下结论。）",
-            "  for suspect files, eyeball the spectrum in a tool like Spek before concluding.)"
-        )
-    );
-}
-
-/// Directory mode: scan in parallel, then write the text report (and optional JSON).
-fn run_batch(cli: &CheckArgs) {
+/// Directory mode: report traversal errors separately from audio results.
+fn run_batch(cli: &CheckArgs) -> (Vec<Outcome>, Vec<TraversalError>) {
     let exts: Vec<String> = cli
         .ext
         .split(',')
@@ -389,10 +293,9 @@ fn run_batch(cli: &CheckArgs) {
         lang.pick("扩展名", "extensions"),
         exts.join(", ")
     );
-    let mut files = collect_audio_files(&cli.path, &exts);
-    files.sort();
+    let (files, traversal) = collect_audio_files(&cli.path, &exts);
 
-    if files.is_empty() {
+    if files.is_empty() && traversal.is_empty() {
         eprintln!(
             "{} {}",
             lang.pick("在以下目录未找到匹配的音频文件:", "no matching audio files found under"),
@@ -405,12 +308,11 @@ fn run_batch(cli: &CheckArgs) {
     eprintln!("{}", lang.pick(&format!("找到 {total} 个文件，开始扫描…"), &format!("Found {total} files, scanning…")));
 
     let done = AtomicUsize::new(0);
-    let threshold = cli.threshold;
-    let peak_db = if cli.noise_floor { None } else { Some(cli.peak_db) };
-    let mut outcomes: Vec<Outcome> = files
+    // Indexed parallel collection preserves sorted input order.
+    let outcomes: Vec<Outcome> = files
         .par_iter()
         .map(|p| {
-            let o = analyze_file(p, threshold, peak_db, lang);
+            let o = analyze_file(p, opts(cli));
             let n = done.fetch_add(1, Ordering::Relaxed) + 1;
             if n % 25 == 0 || n == total {
                 eprint!("\r{} {n}/{total}", lang.pick("扫描中…", "Scanning…"));
@@ -420,28 +322,33 @@ fn run_batch(cli: &CheckArgs) {
         })
         .collect();
     eprintln!();
-    // Deterministic ordering for the report regardless of thread completion order.
-    outcomes.sort_by(|a, b| a.path.cmp(&b.path));
-
-    if let Err(e) = write_reports(cli, &outcomes) {
-        eprintln!("{}: {e}", lang.pick("写入报告失败，请使用不同的新文件名", "failed to write reports, use distinct new files"));
-        exit(1);
-    }
+    (outcomes, traversal)
 }
 
-fn write_reports(cli: &CheckArgs, outcomes: &[Outcome]) -> io::Result<()> {
+fn write_reports(
+    cli: &CheckArgs,
+    outcomes: &[Outcome],
+    traversal: &[TraversalError],
+    single: bool,
+) -> io::Result<()> {
     let mut outputs = output::OutputSet::default();
     let text_file = cli.report.as_deref().map(|p| outputs.reserve(p)).transpose()?;
     let json_file = cli.json.as_deref().map(|p| outputs.reserve(p)).transpose()?;
 
     let lang = cli.lang;
-    let text = build_text_report(&cli.path, outcomes, lang);
+    let albums = if single { Vec::new() } else { album::pcm(&cli.path, outcomes) };
+    let (root, text) = if single {
+        let parent = cli.path.parent().filter(|p| !p.as_os_str().is_empty());
+        (parent.unwrap_or(Path::new(".")), build_single_report(&outcomes[0], lang))
+    } else {
+        (cli.path.as_path(), build_text_report(&cli.path, outcomes, traversal, &albums, lang))
+    };
     if let Some(mut file) = text_file {
         file.write_all(text.as_bytes())?;
     }
     if let Some(file) = json_file {
         let mut writer = io::BufWriter::new(file);
-        serde_json::to_writer_pretty(&mut writer, &build_json(&cli.path, outcomes))?;
+        serde_json::to_writer_pretty(&mut writer, &build_json(root, outcomes, traversal, &albums))?;
         writer.flush()?;
     }
     outputs.commit();
@@ -457,67 +364,66 @@ fn write_reports(cli: &CheckArgs, outcomes: &[Outcome]) -> io::Result<()> {
     Ok(())
 }
 
-/// Recursively collect files whose extension matches `exts`. Skips symlinked directories to avoid
-/// cycles; unreadable entries are silently skipped (they can't be audio we care about).
-fn collect_audio_files(root: &Path, exts: &[String]) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    collect_into(root, exts, &mut out);
-    out
+fn collect_audio_files(root: &Path, exts: &[String]) -> (Vec<PathBuf>, Vec<TraversalError>) {
+    let mut files = Vec::new();
+    let mut traversal = Vec::new();
+    collect_into(root, root, exts, &mut files, &mut traversal);
+    traversal.sort_by(|a, b| a.path.cmp(&b.path));
+    files.sort();
+    (files, traversal)
 }
 
-fn collect_into(dir: &Path, exts: &[String], out: &mut Vec<PathBuf>) {
+/// Follow aliases of regular files, never recurse into symlinked directories.
+fn collect_into(
+    root: &Path,
+    dir: &Path,
+    exts: &[String],
+    out: &mut Vec<PathBuf>,
+    errors: &mut Vec<TraversalError>,
+) {
     let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return,
+        Ok(entries) => entries,
+        Err(e) => {
+            errors.push(TraversalError::new(root, dir, e));
+            return;
+        }
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        // Use symlink-aware metadata so we never follow a symlinked directory into a loop.
-        let meta = match entry.metadata() {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        if meta.is_dir() {
-            if !meta.file_type().is_symlink() {
-                collect_into(&path, exts, out);
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                errors.push(TraversalError::new(root, dir, e));
+                continue;
             }
-        } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-            if exts.iter().any(|want| want == &ext.to_ascii_lowercase()) {
+        };
+        let path = entry.path();
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(e) => {
+                errors.push(TraversalError::new(root, &path, e));
+                continue;
+            }
+        };
+        if kind.is_dir() {
+            collect_into(root, &path, exts, out, errors);
+            continue;
+        }
+        if kind.is_symlink() {
+            match path.metadata() {
+                Ok(m) if m.is_file() => {}
+                Ok(_) => continue,
+                Err(e) => {
+                    errors.push(TraversalError::new(root, &path, e));
+                    continue;
+                }
+            }
+        } else if !kind.is_file() {
+            continue;
+        }
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            if exts.iter().any(|want| want.eq_ignore_ascii_case(ext)) {
                 out.push(path);
             }
         }
-    }
-}
-
-/// Decode + analyze one file, capturing any failure as an error string (never panics).
-fn analyze_file(path: &Path, threshold: f64, peak_db: Option<f64>, lang: Lang) -> Outcome {
-    let result = (|| {
-        let decoded = decode_audio(path, lang)?;
-        if decoded.samples.is_empty() {
-            return Err(lang.pick("没有解码出任何采样", "no samples were decoded").to_string());
-        }
-        let features = spectrum::analyze(
-            &decoded.samples,
-            decoded.sample_rate,
-            opts(threshold, peak_db),
-        );
-        let nyquist = decoded.sample_rate as f32 / 2.0;
-        Ok(Analysis {
-            sample_rate: decoded.sample_rate,
-            format_label: decoded.format_label,
-            cutoff_hz: features.cutoff_hz,
-            ratio: if nyquist > 0.0 {
-                features.cutoff_hz / nyquist
-            } else {
-                0.0
-            },
-            hole_count: features.holes.len(),
-            hires_ext_db: features.hires_ext_db,
-            verdict: classify(&features, decoded.sample_rate),
-        })
-    })();
-    Outcome {
-        path: path.to_path_buf(),
-        result,
     }
 }
