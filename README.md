@@ -8,10 +8,10 @@ CD/lossy material upsampled into a 96/192 kHz container. Point it at one file fo
 whole library for a ranked report of the suspects.
 
 - **Read-only** — it analyzes and reports; it never moves, renames, or deletes anything.
-- **Pure-Rust, zero system dependencies** — FLAC/ALAC/WAV/AIFF/CAF via symphonia; DSD
+- **Default scans use only Rust** — FLAC/ALAC/WAV/AIFF/CAF via symphonia; DSD
   (`.dsf`/`.dff`) via the native [`check-dsd`](#dsd-authenticity-check-dsd) subcommand.
 - **Hi-Res aware** — detects upsampling, empty high-frequency bands, and spectral holes.
-- **Parallel** — a multi-thousand-file library scans in a few minutes on a modern machine.
+- **Optional local model** — inspect compression history, sampling gaps and conflicting evidence.
 
 ## How it works
 
@@ -91,7 +91,7 @@ Unzip the archive and run `lossless-checker.exe` from PowerShell or `cmd`:
 
 If SmartScreen warns about an unrecognized app, choose **More info → Run anyway**.
 
-> The `<ver>` placeholder matches the release tag, e.g. `v0.1.0`. In the [Usage](#usage) examples below, substitute the binary path (`./lossless-checker`) wherever a command shows `cargo run --release --`.
+> The `<ver>` placeholder matches the release tag, e.g. `v0.3.0`. In the [Usage](#usage) examples below, substitute the binary path (`./lossless-checker`) wherever a command shows `cargo run --release --`.
 
 ## Build
 
@@ -104,14 +104,67 @@ cargo build --release
 
 ## Usage
 
-There are two subcommands:
+Use `lossless-checker --version` to check the installed build.
 
 - **`check`** — the PCM fake-lossless detector (FLAC/ALAC/WAV/…). Everything in this section.
 - **`check-dsd`** — native **DSD authenticity** check (parses `.dsf`/`.dff` itself, no system
   dependencies). See [DSD authenticity](#dsd-authenticity-check-dsd) below.
+- **`export-spectrum`** exports the spectrum of one DSD file as CSV.
 
 > Logs and reports default to **Chinese**. Pass `--lang en` for English (as shown in the examples
 > below). The machine-readable JSON report is the same regardless of language.
+
+### PCM analysis modes
+
+| `check --mode` | Output | Requirements |
+| --- | --- | --- |
+| `fast` (default) | Whole-track DSP verdict, optional `--diagnostics` | No model, JSON v2 |
+| `deep` | DSP plus independent compression history | Local lossprint 1.1.0 for scores, JSON v3 |
+| `forensic` | Deep evidence plus per-window diagnostics, conflicts and conservative history decisions | Same optional tool, JSON v3 |
+
+```sh
+lossless-checker check ~/Music --mode fast --lang en
+lossless-checker check song.flac --mode deep --lang en --json deep.json
+lossless-checker check ~/Music --mode forensic --lossprint /path/to/lossprint --json review.json --lang en
+```
+
+The two optional modes run a trusted local [lossprint v1.1 executable](https://github.com/maxdjohnson/lossprint/releases/tag/v1.1)
+with its embedded model. Install it separately on `PATH` or specify the executable
+with `--lossprint`. The checker never downloads it. Use the [pinned setup](benchmark/lossprint/README.md#pinned-offline-build)
+if your platform has no matching upstream binary. Default builds require no model.
+`--jobs` controls DSP. After DSP finishes, the adapter uses one model worker in
+batches of up to 128 files. Allow roughly 1 GiB for the model on the measured
+macOS system. The [paired evaluation](benchmark/modes/README.md) includes timings.
+
+The adapter accepts successful mono/stereo FLAC or linear PCM WAV/AIFF, 44.1 or
+48 kHz, at least two seconds long. Ineligible formats such as ALAC and high-rate
+PCM retain their DSP results. A missing or incompatible executable, an unsupported
+file or a failed inference leaves the score null. Check the per-file model status
+and reason even if the scan exits successfully. Native DSD stays separate.
+
+### Reading history evidence
+
+Under `results[].evidence` in v3, read `history.decision` and `history.reason`
+alongside `model.status`, `model.reason` and `model.score`. The score is uncalibrated.
+`estimated_encoder` and `estimated_bitrate_kbps` are model estimates. The family
+`aac` cannot identify the encoder implementation. The planned windows and
+`unsampled_ranges` both use [start frame, frame count] at the original sample rate.
+They reconstruct the sampling plan, not measured coverage. Long tracks may
+have six short windows with substantial gaps.
+
+* `alert` requires a score ≥0.50 in deep or ≥0.60 in forensic. A local signal
+  can survive low coverage. `no_signal` needs at least 90% planned coverage.
+  In forensic it also requires a score ≤0.20 and no positive time-frequency signal.
+* `abstain` means the evidence is missing, ambiguous, conflicting or insufficient.
+  `skipped` follows an ineligible processing status. `history_summary` counts all four.
+* `conflicts` identifies disagreements. A low cutoff and the shape of the same
+  filter never count as two votes. `sample_rate_origin` reports the high-rate
+  extension check and any independent edge signal. `no_alert` cannot certify provenance.
+* `summary` and `results[].verdict` keep the bandwidth semantics in both schemas.
+  To read v0.2.0 unversioned PCM reports, v2 or v3, use
+  `python3 examples/read_report.py scan.json` from a checkout or
+  `python3 read_report.py scan.json` in the release directory. The reader emits
+  one JSON object per track. Legacy reports have no history score.
 
 **Single file** — detailed verdict:
 
@@ -120,6 +173,7 @@ cargo run --release -- check "path/to/song.flac" --lang en
 ```
 
 ```
+Analysis mode: fast
 File: song.flac
 Format: FLAC
 Sample rate: 48000 Hz
@@ -134,6 +188,7 @@ Verdict: ✅ No cutoff alert. Source provenance remains unknown.
 This high-rate file triggers the extension check.
 
 ```
+Analysis mode: fast
 File: fake96.flac
 Format: FLAC
 Sample rate: 96000 Hz
@@ -160,7 +215,7 @@ After the summary and album review, the text report lists flagged tracks, clean 
 excluded files and traversal errors. Each file has a processing status.
 
 ```
-== Summary ==
+== DSP and processing summary ==
   ✅ No cutoff alert (≥19 kHz)      2086
   ⚠️ Narrowed HF [16.8, 19) kHz     515
   🚩 Highly suspect (<16.8 kHz)     185
@@ -177,7 +232,7 @@ Matches/eligible (share, excluded)  * Eligible tracks below 3
     Transcode evidence 0/0* (—, excluded 12)  Upsampled 1/2* (50.0%, excluded 10)  Known lossy codec 0
   ...
 
-== Flagged files (🚩/🔼 first, each by cutoff ascending) ==
+== DSP flagged files (🚩/🔼 first, each by cutoff ascending) ==
    12672 Hz  🚩  Some Artist - Album/03. track.flac  Status: ok  Reason: -  Valid frames: 88200
    24598 Hz  🔼  Some Artist - Hi-Res Album/01. track.flac  Status: ok  Reason: -  Valid frames: 288000
    17800 Hz  ⚠️  Other Artist - Album/05. track.flac  Status: ok  Reason: -  Valid frames: 96000
@@ -198,7 +253,7 @@ With `--diagnostics`, read `results[].diagnostics.lossy_history` for cutoff shap
 local texture and persistent holes. The separate `upsampling` section reports
 edges near 22.05, 24 and 48 kHz. A null decision includes a skip reason.
 The text report summarizes both signals. Neither changes the track verdict.
-Only a decided `lossy_history.combined` counts toward album transcode evidence.
+Fast mode uses decided `lossy_history.combined` results for album transcode evidence.
 See the [feature comparison](benchmark/time_frequency/README.md) and the separate
 [offline AAC and MP3 experiment](benchmark/codecs/README.md).
 
@@ -224,13 +279,14 @@ The review only affects which albums appear first. Every track keeps its individ
   of suspect cutoffs spanning at most 200 Hz. The lower range wins ties.
   `cutoff_range_hz` reports its endpoints. `upsampled` uses only eligible
   higher-rate tracks. `transcode` requires an independent diagnostic result.
-  With diagnostics off, its eligible count is zero.
+  Fast without diagnostics has zero eligible tracks. Deep and forensic count
+  only history alerts and no-signal decisions. Abstentions stay excluded.
 - Ranking uses the strongest of the similar-cutoff, transcode and upsampling
   signals. Hits with at least three eligible tracks take precedence, then higher
   share, then more matches. Low-cutoff and narrowed counts break ties, followed
   by path. For example, 8/10 similar cutoffs ranks ahead of 1/10.
 
-### Processing status and JSON v2
+### Processing status and JSON v2 example
 
 `check` accepts `--json` and `--report` for one file or a directory. For one file the
 report root is its parent directory. Each path contributes once to `summary`.
@@ -257,6 +313,7 @@ The example selects strong PCM transcode alerts.
 ```json
 {
   "schema_version": 2,
+  "mode": "fast",
   "root": "/music",
   "scanned": 3,
   "summary": { "clean": 0, "narrowed": 0, "suspect": 1, "upsampled": 0, "known_lossy": 1, "inconclusive": 1, "partial": 0, "error": 0 },
@@ -288,6 +345,8 @@ jq -r 'select(.schema_version == 2) | .results[] | select(.status == "ok" and .v
 
 | Flag           | Default                 | Description |
 |----------------|-------------------------|-------------|
+| `--mode` | `fast` | Select fast, deep or forensic. |
+| `--lossprint` | `lossprint` on PATH | Trusted executable for deep or forensic only. |
 | `--peak-db`    | `65`                    | Peak-relative threshold (dB below the spectral peak) for the default detector. Calibrated; override only for debugging. |
 | `--noise-floor`| off                     | Use the legacy noise-floor detector (with `--threshold`) instead of peak-relative. Kept for comparison. |
 | `--threshold`  | `10.0`                  | Noise-floor multiplier — only used with `--noise-floor`. |
