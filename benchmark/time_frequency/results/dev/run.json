@@ -1,0 +1,35 @@
+{
+  "jobs": 1,
+  "binary": "07bd9d460ff7e241dac94f21c59a01e756ababb62042892d0e49b3962744b7c2",
+  "manifest": "d9ac5f7e993b03e95db7b63d2faf3f1ead35d745d5cbf9ab7046317def21ac62",
+  "runs": {
+    "default": [
+      {
+        "seconds": 2.490875125018647,
+        "audio_seconds": 2131.78,
+        "realtime": 855.8357577174976,
+        "peak_rss_bytes": 5849088
+      },
+      {
+        "seconds": 2.4265739579859655,
+        "audio_seconds": 2131.78,
+        "realtime": 878.5143321035879,
+        "peak_rss_bytes": 5341184
+      }
+    ],
+    "diagnostics": [
+      {
+        "seconds": 2.242670417006593,
+        "audio_seconds": 2131.78,
+        "realtime": 950.5542962685511,
+        "peak_rss_bytes": 5865472
+      },
+      {
+        "seconds": 2.22686933298246,
+        "audio_seconds": 2131.78,
+        "realtime": 957.299096281008,
+        "peak_rss_bytes": 5980160
+      }
+    ]
+  }
+}

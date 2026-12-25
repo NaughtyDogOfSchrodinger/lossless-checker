@@ -1,0 +1,94 @@
+{
+  "summary": {
+    "piano": {
+      "upsampling": {
+        "legacy": {
+          "fp": 1,
+          "tp": 14
+        },
+        "edge": {
+          "tn": 1,
+          "fn": 7,
+          "tp": 7
+        }
+      },
+      "history": {
+        "shape": {
+          "tn": 11,
+          "fp": 1,
+          "tp": 2,
+          "fn": 2
+        },
+        "sparsity": {
+          "tn": 12,
+          "fn": 4
+        },
+        "combined": {
+          "tn": 11,
+          "fp": 1,
+          "tp": 2,
+          "fn": 2
+        }
+      }
+    },
+    "percussion": {
+      "upsampling": {
+        "legacy": {},
+        "edge": {}
+      },
+      "history": {
+        "shape": {
+          "tn": 2
+        },
+        "sparsity": {
+          "tn": 2
+        },
+        "combined": {
+          "tn": 2
+        }
+      }
+    },
+    "synthetic": {
+      "upsampling": {
+        "legacy": {
+          "tn": 4,
+          "fn": 3,
+          "tp": 24
+        },
+        "edge": {
+          "tn": 4,
+          "fn": 15,
+          "tp": 12
+        }
+      },
+      "history": {
+        "shape": {
+          "negative_abstentions": 1,
+          "tn": 23,
+          "fp": 2,
+          "tp": 4,
+          "fn": 4
+        },
+        "sparsity": {
+          "negative_abstentions": 1,
+          "tn": 25,
+          "fn": 8
+        },
+        "combined": {
+          "negative_abstentions": 1,
+          "tn": 23,
+          "fp": 2,
+          "tp": 4,
+          "fn": 4
+        }
+      }
+    }
+  },
+  "timing": {
+    "seconds": 2.191155875014374,
+    "audio_seconds": 834.156,
+    "realtime": 380.69222254419844,
+    "peak_rss_bytes": 5865472
+  },
+  "binary": "07bd9d460ff7e241dac94f21c59a01e756ababb62042892d0e49b3962744b7c2"
+}
