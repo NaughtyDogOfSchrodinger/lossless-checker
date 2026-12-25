@@ -1,34 +1,34 @@
 {
   "jobs": 1,
-  "binary": "07bd9d460ff7e241dac94f21c59a01e756ababb62042892d0e49b3962744b7c2",
+  "binary": "c4966ccc39ad62184254b1c7dd78fbd5aced0c14403f2418c8ecb3c49445fb14",
   "manifest": "97feade337bea6990e5b458a6f513202849fd2ca91acc25207c120cf83ce59d2",
   "runs": {
     "default": [
       {
-        "seconds": 4.218293749989243,
+        "seconds": 4.9074898330145516,
         "audio_seconds": 3959.02,
-        "realtime": 938.5358712892139,
-        "peak_rss_bytes": 5554176
+        "realtime": 806.7301481433881,
+        "peak_rss_bytes": 5423104
       },
       {
-        "seconds": 4.108150832995307,
+        "seconds": 4.085582582978532,
         "audio_seconds": 3959.02,
-        "realtime": 963.6987931899829,
-        "peak_rss_bytes": 6012928
+        "realtime": 969.0221454570958,
+        "peak_rss_bytes": 5767168
       }
     ],
     "diagnostics": [
       {
-        "seconds": 4.303889000002528,
+        "seconds": 6.0209742080187425,
         "audio_seconds": 3959.02,
-        "realtime": 919.8703776973977,
-        "peak_rss_bytes": 6406144
+        "realtime": 657.5381098174065,
+        "peak_rss_bytes": 5718016
       },
       {
-        "seconds": 4.225337000010768,
+        "seconds": 4.673072042001877,
         "audio_seconds": 3959.02,
-        "realtime": 936.9714178987169,
-        "peak_rss_bytes": 6062080
+        "realtime": 847.198580380544,
+        "peak_rss_bytes": 5521408
       }
     ]
   }

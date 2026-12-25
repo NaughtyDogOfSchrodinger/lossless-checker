@@ -140,8 +140,8 @@ See the individual [dev](results/dev/run.json) and [holdout](results/blind/run.j
 
 | Files | Default seconds | Diagnostics seconds | Change | Peak RSS MiB, default → diagnostics |
 | --- | ---: | ---: | ---: | ---: |
-| 147 dev | 2.459 | 2.235 | −9.1% | 5.58 → 5.70 |
-| 273 holdout | 4.163 | 4.265 | +2.4% | 5.73 → 6.11 |
+| 147 dev | 2.334 | 2.156 | −7.6% | 5.59 → 5.91 |
+| 273 holdout | 4.497 | 5.347 | +18.9% | 5.50 → 5.45 |
 
 Recompute the paired tables without audio with
 `python3 benchmark/time_frequency/summary.py`. For a fresh measurement,

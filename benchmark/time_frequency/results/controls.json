@@ -85,10 +85,10 @@
     }
   },
   "timing": {
-    "seconds": 2.191155875014374,
+    "seconds": 2.2358275419974234,
     "audio_seconds": 834.156,
-    "realtime": 380.69222254419844,
-    "peak_rss_bytes": 5865472
+    "realtime": 373.08602042480845,
+    "peak_rss_bytes": 5685248
   },
-  "binary": "07bd9d460ff7e241dac94f21c59a01e756ababb62042892d0e49b3962744b7c2"
+  "binary": "c4966ccc39ad62184254b1c7dd78fbd5aced0c14403f2418c8ecb3c49445fb14"
 }

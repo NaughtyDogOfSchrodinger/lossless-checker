@@ -45,7 +45,7 @@ pub struct SpectralFeatures {
     /// to the spectral peak, in dB. Very negative => the hi-res band is empty.
     pub hires_ext_db: Option<f32>,
     pub stereo: Option<StereoFeatures>,
-    pub diagnostics: Option<DiagnosticReport>,
+    pub diagnostics: Option<Box<DiagnosticReport>>,
 }
 
 /// Detection options. `peak_db = Some(db)` selects the default peak-relative cutoff
@@ -271,7 +271,7 @@ impl Spectrum {
             holes: detect_holes(&smooth, bin_hz, cutoff_hz),
             hires_ext_db,
             stereo: self.stereo.map(|s| s.finish(&self.sums, self.rate)),
-            diagnostics: self.diagnostics.map(Diagnostics::finish),
+            diagnostics: self.diagnostics.map(Diagnostics::finish).map(Box::new),
         })
     }
 }

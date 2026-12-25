@@ -52,8 +52,9 @@ fn status_line(o: &Outcome, lang: Lang) -> String {
             };
             let h = &d.lossy_history;
             let u = &d.upsampling;
-            let _ = write!(line, "  {} ({}): {}  {}: {}",
+            let _ = write!(line, "  {} ({} {}): {}  {}: {}",
                 lang.pick("有损历史诊断", "Lossy history diagnostic"), h.valid,
+                lang.pick("个有效声道窗口", "valid channel-windows"),
                 label(h.combined, h.reason), lang.pick("升频边缘", "Resampling edge"),
                 label(u.candidate, u.reason));
         }
@@ -305,7 +306,7 @@ pub fn build_json<'a>(
                 hires_ext_db: features.hires_ext_db.map(|db| (db * 10.0).round() / 10.0),
                 holes: features.holes.len(),
                 stereo: features.stereo.as_ref(),
-                diagnostics: features.diagnostics.as_ref(),
+                diagnostics: features.diagnostics.as_deref(),
                 verdict: *verdict,
             }),
             _ => None,
