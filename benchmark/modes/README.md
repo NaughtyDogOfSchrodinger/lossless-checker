@@ -123,3 +123,39 @@ unsampled ranges and history decisions for each verified PCM input.
 ```sh
 python3 -m benchmark.modes.replay --compare dev forensic "$w/reports/dev-forensic.json"
 ```
+
+## End-to-end runtime
+
+One run per mode on a 12-core Apple M3 Pro with 18 GiB, macOS arm64, Rust
+1.96.0 release build and the checksum-verified lossprint 1.1.0 executable.
+The [timings](results/timings.jsonl) cover all 147 development and 273
+holdout files, including direct AAC and high-rate controls. Both model
+modes scored exactly 133 and 247 ordinary PCM files, respectively. Each
+scan used one DSP worker and at most one model process with one worker.
+Times include startup, decoding, optional inference and JSON output.
+Peak RSS is the child high-water mark reported by wait4, including model
+work on this host. Timing noise and other activity affect small differences.
+
+| Split | Mode | Seconds | Audio seconds per second | Peak RSS MiB |
+| --- | --- | ---: | ---: | ---: |
+| Dev | fast | 2.29 | 929.5 | 5.27 |
+| Dev | deep | 44.47 | 47.9 | 943.19 |
+| Dev | forensic | 52.01 | 41.0 | 990.80 |
+| Holdout | fast | 4.26 | 928.8 | 5.59 |
+| Holdout | deep | 87.55 | 45.2 | 1093.42 |
+| Holdout | forensic | 84.38 | 46.9 | 1134.19 |
+
+After [fixture generation](../README.md#generate-and-repeat), point `BIN` to
+the [local lossprint executable](../lossprint/README.md) and use a fresh
+directory for the reports. This measurement script runs on macOS and Linux.
+All six reports matched the stored predictions. Raw reports stay local.
+
+```sh
+cargo build --release --locked
+python3 -m benchmark.modes.measure target/release/lossless-checker "$BIN" "$w/pilot" "$w/reports"
+for part in dev blind; do
+  for mode in fast deep forensic; do
+    python3 -m benchmark.modes.replay --compare "$part" "$mode" "$w/reports/$part-$mode.json"
+  done
+done
+```
