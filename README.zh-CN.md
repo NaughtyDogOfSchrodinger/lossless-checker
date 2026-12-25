@@ -296,7 +296,7 @@ cargo run --release -- check-dsd ~/DSD --album-summary --format json
 ```
 
 `--album-summary` 在文本和 JSON 中使用相同的专辑分组与排序规则。多个输入以共同的上级目录为复核根目录，
-文件路径为绝对路径。DSD 单独汇总 `dsd_suspicious`，只将 Pass 和 Suspicious 纳入分母，排除不支持和解析失败的文件。
+重叠路径指向同一文件时只计一次。单曲报告保留输入路径的写法。DSD 单独汇总 `dsd_suspicious`，只将 Pass 和 Suspicious 纳入分母，排除不支持和解析失败的文件。
 
 `check-dsd` **零系统依赖**。它自己解析 `.dsf`/`.dff` 容器，取出原始 1-bit 流，直接计算其全频段功率谱
 （到 DSD 奈奎斯特，DSD64 约 1.41 MHz）。这暴露了转制者难以低成本伪造的物理指纹：**噪声整形**

@@ -1,5 +1,6 @@
 //! `check-dsd` orchestration: file discovery, parallel per-file analysis, and reporting.
 
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -47,6 +48,7 @@ pub struct DsdCheckArgs {
 /// One file's outcome: a verdict (including the Unsupported status) or a parse failure.
 struct DsdOutcome {
     path: PathBuf,
+    review_path: PathBuf,
     result: Result<DsdVerdict, DsdError>,
 }
 
@@ -55,26 +57,18 @@ pub fn run_check_dsd(args: DsdCheckArgs) -> i32 {
     let lang = args.lang;
     let exts = [String::from("dsf"), String::from("dff")];
 
-    // Use one spelling for overlapping inputs such as ./Album, Album/CD1
-    // and an absolute file path. Keep single-input JSON paths as supplied.
-    let mut paths = args.paths;
-    if paths.len() > 1 {
-        for path in &mut paths {
-            if let Ok(full) = std::path::absolute(&*path) {
-                *path = full;
-            }
-        }
-    }
-    let mut files = Vec::new();
+    let paths = args.paths;
+    let multiple = paths.len() > 1;
+    let mut discovered = Vec::new();
     for p in &paths {
         if p.is_dir() {
             let (found, errors) = crate::collect_audio_files(p, &exts);
-            files.extend(found);
+            discovered.extend(found);
             for e in errors {
                 eprintln!("{}: {}: {}", lang.pick("遍历失败", "Traversal error"), p.join(e.path).display(), e.error);
             }
         } else if p.is_file() && has_dsd_ext(p) {
-            files.push(p.clone());
+            discovered.push(p.clone());
         } else {
             eprintln!(
                 "{}: {}",
@@ -83,8 +77,17 @@ pub fn run_check_dsd(args: DsdCheckArgs) -> i32 {
             );
         }
     }
-    files.sort();
-    files.dedup();
+    // Identity is separate from the path used to open and report the file.
+    // Prefer a direct relative spelling when overlapping inputs supply several.
+    let mut files = BTreeMap::<PathBuf, PathBuf>::new();
+    for path in discovered {
+        let key = if multiple { identity(&path) } else { path.clone() };
+        files.entry(key).and_modify(|display| {
+            if spelling(&path) < spelling(display) {
+                display.clone_from(&path);
+            }
+        }).or_insert(path);
+    }
 
     if files.is_empty() {
         eprintln!("{}", lang.pick("未找到 .dsf / .dff 文件", "no .dsf / .dff files found"));
@@ -107,29 +110,34 @@ pub fn run_check_dsd(args: DsdCheckArgs) -> i32 {
     // frames sequentially. A lone file instead parallelizes its own frames to use the whole machine.
     let parallel_frames = total == 1;
     let mut outcomes: Vec<DsdOutcome> = files
-        .par_iter()
-        .map(|p| {
-            let result = analyze_one(p, fft_size, th, parallel_frames);
+        .into_par_iter()
+        .map(|(review_path, path)| {
+            let result = analyze_one(&path, fft_size, th, parallel_frames);
             let n = done.fetch_add(1, Ordering::Relaxed) + 1;
             if n % 10 == 0 || n == total {
                 eprint!("\r{} {n}/{total}", lang.pick("分析中…", "Analyzing…"));
                 let _ = io::stderr().flush();
             }
-            DsdOutcome { path: p.clone(), result }
+            DsdOutcome { path, review_path, result }
         })
         .collect();
     eprintln!();
     outcomes.sort_by(|a, b| a.path.cmp(&b.path));
 
-    let root = scan_root(&paths);
+    let root = if multiple { PathBuf::from(".") } else { scan_root(&paths) };
     let albums = args.album_summary.then(|| {
-        album::dsd(&root, outcomes.iter().map(|o| {
+        let review_root = if multiple {
+            scan_root(&paths.iter().map(|p| identity(p)).collect::<Vec<_>>())
+        } else {
+            root.clone()
+        };
+        album::dsd(&review_root, outcomes.iter().map(|o| {
             let hit = match &o.result {
                 Ok(v) if v.status == VerdictStatus::Pass => Some(false),
                 Ok(v) if v.status == VerdictStatus::Suspicious => Some(true),
                 _ => None,
             };
-            (o.path.as_path(), hit)
+            (o.review_path.as_path(), hit)
         }))
     });
     if args.as_json {
@@ -151,6 +159,18 @@ fn has_dsd_ext(p: &Path) -> bool {
         p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
         Some("dsf") | Some("dff")
     )
+}
+
+// Resolve symlinks and parent components for identity only. On failure keep
+// the entry so the normal traversal and decoder error handling still applies.
+fn identity(path: &Path) -> PathBuf {
+    path.canonicalize()
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn spelling(path: &Path) -> (bool, usize, &Path) {
+    (path.is_absolute(), path.components().count(), path)
 }
 
 /// Compare all paths relative to a common root, including multi-directory scans.

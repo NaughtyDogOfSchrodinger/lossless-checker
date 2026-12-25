@@ -220,10 +220,11 @@ fn dsd_uses_the_same_folder_rules_and_excludes_errors_and_unsupported_files() {
     );
     // Reverse order, change locale and job count, and repeat the first disc
     // via an absolute path. No repeated track should inflate the ratio.
-    let absolute = lib.0.canonicalize().unwrap().join("Artist/Z/CD1");
+    let absolute = lib.0.join("Artist/Z/CD1").canonicalize().unwrap();
     let overlapping: Value = serde_json::from_str(&lib.run(&[
         "check-dsd",
-        "./Artist/A",
+        "Artist/A",
+        "./Artist/Z",
         absolute.to_str().unwrap(),
         "Artist/Z",
         "--album-summary",
@@ -266,4 +267,42 @@ fn dsd_uses_the_same_folder_rules_and_excludes_errors_and_unsupported_files() {
         .find(|r| r["file"].as_str().unwrap().ends_with("1.dsf"))
         .unwrap();
     assert_eq!(one["results"][0]["status"], album_track["status"]);
+}
+
+#[test]
+fn dsd_resolves_overlapping_roots_without_rewriting_track_paths() {
+    let lib = Library::new("dsd-overlap");
+    lib.add("Artist/Z/CD1/one.dsf", &dsf(16));
+    lib.add("Artist/Z/CD1/broken.dsf", b"invalid");
+    let direct = "Artist/Z";
+    let alias = "Artist/Z/CD1/../CD1";
+    let run = |paths: &[&str], summary: bool| -> Value {
+        let mut args = vec!["check-dsd", "--format", "json"];
+        if summary {
+            args.push("--album-summary");
+        }
+        args.extend_from_slice(paths);
+        serde_json::from_str(&lib.run(&args)).unwrap()
+    };
+    let one = run(&[direct], true);
+    assert_eq!(one["scanned"], 2);
+    assert_eq!(one["albums"][0]["path"], ".");
+    assert_eq!(one["albums"][0]["total"], 2);
+    assert_eq!(one["albums"][0]["dsd_suspicious"]["excluded"], 1);
+    for paths in [[direct, alias], [alias, direct]] {
+        assert_eq!(run(&paths, true), one);
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("CD1", lib.0.join("Artist/Z/disc-link")).unwrap();
+        assert_eq!(run(&[direct, "./Artist/Z/disc-link"], true), one);
+    }
+    let plain = run(&[direct, alias], false);
+    assert!(plain.get("albums").is_none());
+    assert_eq!(plain["results"], one["results"]);
+    assert_eq!(plain["errors"], one["errors"]);
+    for group in ["results", "errors"] {
+        let path = plain[group][0]["file"].as_str().unwrap();
+        assert!(std::path::Path::new(path).is_relative(), "{path}");
+    }
 }

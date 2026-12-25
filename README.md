@@ -325,8 +325,9 @@ cargo run --release -- check-dsd ~/DSD --album-summary --format json
 ```
 
 `--album-summary` uses the same folder and ranking rules in both formats.
-For multiple inputs, the common ancestor is the review root and file paths
-are absolute. The separate `dsd_suspicious` count uses only Pass and Suspicious
+For multiple inputs, the common ancestor is the review root. Overlapping paths
+to the same file count once. Reported track paths retain their input spelling.
+The separate `dsd_suspicious` count uses only Pass and Suspicious
 tracks. Unsupported inputs and parse errors are excluded.
 
 `check-dsd` needs **no system dependencies**. It parses the `.dsf`/`.dff` container itself, pulls
