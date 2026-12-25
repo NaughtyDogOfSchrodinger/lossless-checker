@@ -21,9 +21,11 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
-          - os: macos-latest
+          # Cross-compile the ARM package with the same SDK as the Intel build.
+          # Hosted ARM runner availability can delay or cancel tag builds.
+          - os: macos-26-intel
             target: x86_64-apple-darwin
-          - os: macos-latest
+          - os: macos-26-intel
             target: aarch64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -58,6 +60,10 @@ jobs:
             7z a "$dir.zip" "$dir" >/dev/null
             echo "ASSET=$dir.zip" >> "$GITHUB_ENV"
           else
+            if [[ "$RUNNER_OS" == macOS ]]; then
+              arch="${TARGET%%-*}"
+              lipo -verify_arch "${arch/aarch64/arm64}" "target/$TARGET/release/lossless-checker"
+            fi
             cp "target/$TARGET/release/lossless-checker" "$dir/"
             tar czf "$dir.tar.gz" "$dir"
             echo "ASSET=$dir.tar.gz" >> "$GITHUB_ENV"
