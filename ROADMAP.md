@@ -6,7 +6,7 @@ Can we find high-bitrate MP3, AAC and Opus transcodes without flagging more genu
 A 320 kbps MP3 can retain energy near 20 kHz. A genuine acoustic recording may have little
 energy above 16 kHz. Moving one cutoff threshold trades one error for the other.
 
-We plan to measure traces of **prior lossy encoding** alongside the existing bandwidth check.
+We measure traces of **prior lossy encoding** alongside the existing bandwidth check.
 Each of these questions needs its own result and evaluation.
 
 - **Compression history.** Does decoded PCM show evidence of a previous lossy encode?
@@ -19,7 +19,7 @@ the recording chain.
 
 ## Work sequence
 
-The table describes proposed work. The CLI and defaults in the [README](./README.md#usage)
+The table links each work item to its requirements. The CLI and defaults in the [README](./README.md#usage)
 remain current. Research tasks can finish with a documented decision to drop a detector.
 
 | Priority | Task | Deliverable | Depends on |
@@ -105,9 +105,11 @@ candidate optional. Publish the trade-offs and the sample gaps.
   Distinguish AAC from ALAC in M4A. Keep stable machine keys and version the JSON format.
 - Protect input audio from report and CSV path collisions. Align PCM text with the existing
   16.8 kHz boundary and keep DSD's 16.5 kHz rule separate.
-- Candidate modes are `fast` for DSP, `deep` for optional model scoring and `forensic` for
-  combined evidence. Explain conflicts, skipped analysis, coverage and estimated codec family.
-  Keep offline operation and the model-free build. Calibrate any reported probability.
+- [P2 release decision](benchmark/modes/README.md) keeps `fast` as the offline
+  default. The optional `deep` and `forensic` modes use a separate local model.
+  The pilot met all three numerical targets for model evidence but exposed
+  low-pass failures and sampling gaps. Scores remain uncalibrated.
+  See [mode selection and JSON migration](README.md#pcm-analysis-modes).
 - Use album consensus to rank manual review. Separate sibling albums, specify multi-disc handling
   and show matching, eligible and excluded track counts. Preserve each track's own result.
 

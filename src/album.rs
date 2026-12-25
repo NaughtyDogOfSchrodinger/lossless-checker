@@ -9,7 +9,6 @@ use serde::Serialize;
 
 use crate::check::{Outcome, State};
 use crate::i18n::Lang;
-use crate::spectrum::SpectralFeatures;
 use crate::verdict::Verdict;
 
 // Review heuristics only. Neither is a classifier threshold.
@@ -193,7 +192,14 @@ fn cluster(cutoffs: &mut [u32]) -> (usize, Option<[u32; 2]>) {
 
 // The independent diagnostic may abstain. Never turn a bandwidth verdict
 // or an already lossy input into compression-history evidence.
-fn transcode_evidence(features: &SpectralFeatures) -> Option<bool> {
+fn transcode_evidence(track: &Outcome) -> Option<bool> {
+    if let Some(evidence) = &track.evidence {
+        // An abstention never falls back to a weaker diagnostic.
+        return evidence.history.decision.signal();
+    }
+    let State::Ok { features, .. } = &track.state else {
+        return None;
+    };
     features
         .diagnostics
         .as_ref()
@@ -213,7 +219,7 @@ pub(crate) fn pcm(root: &Path, outcomes: &[Outcome]) -> Vec<Album> {
                     State::Ok {
                         verdict, features, ..
                     } => {
-                        if let Some(hit) = transcode_evidence(features) {
+                        if let Some(hit) = transcode_evidence(row) {
                             history += 1;
                             hits += usize::from(hit);
                         }

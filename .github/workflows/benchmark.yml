@@ -1,10 +1,10 @@
 name: Benchmark checks
 on:
   pull_request:
-    paths: ['benchmark/**', '.github/workflows/benchmark.yml']
+    paths: ['benchmark/**', 'examples/**', '.github/workflows/benchmark.yml']
   push:
     branches: [master]
-    paths: ['benchmark/**', '.github/workflows/benchmark.yml']
+    paths: ['benchmark/**', 'examples/**', '.github/workflows/benchmark.yml']
 
 permissions:
   contents: read
@@ -17,9 +17,12 @@ jobs:
       - run: python3 -m unittest discover -s benchmark -v
       - run: python3 -m unittest benchmark.lossprint.test_run -v
       - run: python3 -m unittest discover -s benchmark/time_frequency -v
+      - run: python3 -m unittest benchmark.modes.test_replay -v
+      - run: python3 -m unittest discover -s examples -v
       - name: Recompute comparisons without downloading audio or models
         run: |
           python3 benchmark/time_frequency/summary.py
+          python3 -m benchmark.modes.replay
           for split in dev blind; do
             d="benchmark/results/$split"
             python3 benchmark/score.py "$d/manifest.jsonl" "$d/baseline.jsonl" "benchmark/lossprint/results/$split/model.jsonl" > /dev/null

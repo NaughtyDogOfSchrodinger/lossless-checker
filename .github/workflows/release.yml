@@ -1,13 +1,13 @@
 name: Release
 
-# Build per-platform binaries and publish them to a GitHub Release whenever a vX.Y.Z tag is pushed.
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
+  pull_request:
+    paths: ['.github/workflows/release.yml', 'Cargo.toml', 'docs/releases/**']
 
 permissions:
-  contents: write # needed to create the release and upload assets via GITHUB_TOKEN
+  contents: read
 
 jobs:
   build:
@@ -21,17 +21,17 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
-          - os: macos-latest
+          # Cross-compile the ARM package with the same SDK as the Intel build.
+          # Hosted ARM runner availability can delay or cancel tag builds.
+          - os: macos-26-intel
             target: x86_64-apple-darwin
-          - os: macos-latest
+          - os: macos-26-intel
             target: aarch64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
 
@@ -40,33 +40,95 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Package (Unix)
-        if: runner.os != 'Windows'
+      - name: Package
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          dir="lossless-checker-${{ github.ref_name }}-${{ matrix.target }}"
+          version="v$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$version" != "$GITHUB_REF_NAME" ]]; then
+            echo "Tag differs from the Cargo package version" >&2
+            exit 1
+          fi
+          dir="lossless-checker-$version-$TARGET"
           mkdir "$dir"
-          cp "target/${{ matrix.target }}/release/lossless-checker" "$dir/"
-          cp README.md README.zh-CN.md LICENSE "$dir/"
-          tar czf "$dir.tar.gz" "$dir"
-          echo "ASSET=$dir.tar.gz" >> "$GITHUB_ENV"
+          cp README.md README.zh-CN.md LICENSE examples/read_report.py "$dir/"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cp "target/$TARGET/release/lossless-checker.exe" "$dir/"
+            7z a "$dir.zip" "$dir" >/dev/null
+            echo "ASSET=$dir.zip" >> "$GITHUB_ENV"
+          else
+            if [[ "$RUNNER_OS" == macOS ]]; then
+              arch="${TARGET%%-*}"
+              lipo "target/$TARGET/release/lossless-checker" -verify_arch "${arch/aarch64/arm64}"
+            fi
+            cp "target/$TARGET/release/lossless-checker" "$dir/"
+            tar czf "$dir.tar.gz" "$dir"
+            echo "ASSET=$dir.tar.gz" >> "$GITHUB_ENV"
+          fi
 
-      - name: Package (Windows)
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          dir="lossless-checker-${{ github.ref_name }}-${{ matrix.target }}"
-          mkdir "$dir"
-          cp "target/${{ matrix.target }}/release/lossless-checker.exe" "$dir/"
-          cp README.md README.zh-CN.md LICENSE "$dir/"
-          7z a "$dir.zip" "$dir" >/dev/null
-          echo "ASSET=$dir.zip" >> "$GITHUB_ENV"
-
-      - name: Upload to release
-        uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@v7
         with:
-          files: ${{ env.ASSET }}
-          fail_on_unmatched_files: true
-          generate_release_notes: true
+          name: package-${{ matrix.target }}
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  verify:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: package-*
+          path: dist
+          merge-multiple: true
+      - name: Test the archives and compute checksums
+        working-directory: dist
+        run: |
+          test "$(find . -type f -name '*.tar.gz' | wc -l)" -eq 4
+          test "$(find . -type f -name '*.zip' | wc -l)" -eq 1
+          for file in *.tar.gz; do
+            tar tzf "$file" | grep -q '/lossless-checker$'
+          done
+          unzip -tq ./*.zip
+          for file in *-linux-*.tar.gz; do
+            tar xzf "$file"
+            "./${file%.tar.gz}/lossless-checker" --version
+          done
+          sha256sum *.tar.gz *.zip > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: checksums
+          path: dist/SHA256SUMS
+          retention-days: 7
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: verify
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Verify the complete set and publish once
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS)
+          notes="docs/releases/$GITHUB_REF_NAME.md"
+          args=(--generate-notes)
+          if [[ -f "$notes" ]]; then
+            args=(--notes-file "$notes")
+          fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
+            "${args[@]}" dist/*.tar.gz dist/*.zip dist/SHA256SUMS

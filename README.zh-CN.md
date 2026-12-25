@@ -7,10 +7,10 @@
 也可对整个音乐库批量扫描、输出排好序的可疑清单。
 
 - **严格只读**——只分析、只报告，绝不移动、改名或删除任何文件。
-- **纯 Rust、零系统依赖**——FLAC/ALAC/WAV/AIFF/CAF 走 symphonia;DSD（`.dsf`/`.dff`）走原生
+- **默认扫描使用纯 Rust，无需外部模型**——FLAC/ALAC/WAV/AIFF/CAF 走 symphonia;DSD（`.dsf`/`.dff`）走原生
   [`check-dsd`](#dsd-真伪检测-check-dsd) 子命令。
 - **Hi-Res 感知**——可检测上采样、空高频段、以及频谱空洞。
-- **并行**——几千个文件的库在现代机器上几分钟即可扫完。
+- **可选本地模型**，可查看有损历史、采样空白及证据分歧。
 
 ## 原理
 
@@ -84,7 +84,7 @@ xattr -d com.apple.quarantine ./lossless-checker
 
 若 SmartScreen 提示应用无法识别，点**更多信息 → 仍要运行**。
 
-> `<版本>` 占位符对应发布标签，如 `v0.1.0`。下面[使用](#使用)示例里凡是写 `cargo run --release --`
+> `<版本>` 占位符对应发布标签，如 `v0.3.0`。下面[使用](#使用)示例里凡是写 `cargo run --release --`
 > 的地方，都可替换成二进制路径（`./lossless-checker`）。
 
 ## 构建
@@ -98,11 +98,56 @@ cargo build --release
 
 ## 使用
 
-工具分两个子命令：
+用 `lossless-checker --version` 查看当前版本。
 
 - **`check`** —— PCM 假无损检测（FLAC/ALAC/WAV/…）。本节全部内容。
 - **`check-dsd`** —— 原生 **DSD 真伪检测**（自解析 `.dsf`/`.dff`，零系统依赖）。见下文
   [DSD 真伪检测](#dsd-真伪检测-check-dsd)。
+- **`export-spectrum`** 将单个 DSD 文件的频谱导出为 CSV。
+
+### PCM 分析模式
+
+| `check --mode` | 报告内容 | 依赖和格式 |
+| --- | --- | --- |
+| `fast`（默认） | 全曲 DSP 判定，可加 `--diagnostics` | 无需模型，JSON v2 |
+| `deep` | DSP 与独立的有损历史判断 | 评分需本地 lossprint 1.1.0，JSON v3 |
+| `forensic` | 在 deep 基础上补充时频特征、证据分歧，采用更保守的判断规则 | 同一可选模型，JSON v3 |
+
+```sh
+lossless-checker check ~/Music --mode fast
+lossless-checker check song.flac --mode deep --json deep.json
+lossless-checker check ~/Music --mode forensic --lossprint /path/to/lossprint --json review.json
+```
+
+如需模型评分，请单独安装可信的 [lossprint v1.1](https://github.com/maxdjohnson/lossprint/releases/tag/v1.1)，
+将可执行文件放到 `PATH` 里，或用 `--lossprint` 指定路径。没有对应平台的上游安装包时可参照
+[固定版本的构建说明](benchmark/lossprint/README.md#pinned-offline-build)。工具不会自动下载模型。
+`--jobs` 控制 DSP 并发。DSP 完成后，模型使用单进程、单工作线程，每批最多 128 个文件。
+在本次 macOS [实测](benchmark/modes/README.md)中，模型模式峰值内存约为 1 GiB。
+
+模型只分析已成功解码的 44.1/48 kHz 单声道或双声道 FLAC、线性 PCM WAV/AIFF，且时长至少 2 秒。
+对于 ALAC、高采样率 PCM 等不支持的输入，以及模型缺失、版本不符、推理失败等情况，保留 DSP 结果，
+模型分数为空。即使命令正常退出，也应检查各曲目的模型状态和原因。DSD 仍使用独立命令。
+
+### 读取有损历史与迁移 JSON
+
+v3 在 `results[].evidence` 中分别报告 `history.decision`、`history.reason`、`model.status`、
+`model.reason` 和 `model.score`。分数未经概率校准。`estimated_encoder` 和 `estimated_bitrate_kbps`
+只是编码家族和码率估计，`aac` 无法确定具体编码器。模型的 `planned_windows` 和 `unsampled_ranges`
+都按原采样率记录为 [起始帧, 帧数]。这些区间由固定版本的采样计划推算，实际覆盖可能有差异。
+长曲目只抽取六段，采样间隙可能漏掉局部转码。
+
+- `alert` 表示检出线索。deep 的分数线是 0.50，forensic 是 0.60，均含边界。
+  局部阳性可以触发告警。`no_signal` 要求计划覆盖至少 90%，forensic 还要求分数不高于 0.20，
+  且时频诊断没有阳性线索。
+- `abstain` 表示缺少证据、分数临界、覆盖不足或证据冲突。`skipped` 表示处理状态不允许推理。
+  `history_summary` 单独统计四种结果。
+- `conflicts` 列出证据分歧。低截止与同一滤波造成的形态特征不会重复计分。
+  `sample_rate_origin` 单列高频延伸告警和可选的升频边缘。`no_alert` 不能证明录音原生无损。
+- v2 和 v3 的 `summary` 及 `results[].verdict` 始终反映 DSP 和处理状态。
+  读取 v0.2.0 无版本号的 PCM 报告、v2 或 v3，可在源码目录运行
+  `python3 examples/read_report.py scan.json`，在发布包目录运行 `python3 read_report.py scan.json`。
+  每行输出一条 JSON，旧版报告中缺少的有损历史保留为空。
 
 **单文件** —— 输出详细判断：
 
@@ -113,6 +158,7 @@ cargo run --release -- check "path/to/song.flac"
 > 输出默认中文；加 `--lang en` 切换为英文。机器可读的 JSON 报告不受语言影响。
 
 ```
+分析模式: fast
 文件: song.flac
 格式: FLAC
 采样率: 48000 Hz
@@ -127,6 +173,7 @@ cargo run --release -- check "path/to/song.flac"
 下面的高采样率文件触发了高频延伸告警。
 
 ```
+分析模式: fast
 文件: fake96.flac
 格式: FLAC
 采样率: 96000 Hz
@@ -148,10 +195,10 @@ cargo run --release -- check ~/Music --report scan.txt --json scan.json
 `--report`、`--json` 和 `export-spectrum` 的 CSV 输出都要使用**互不相同的新路径**。
 如果目标文件或链接已存在，或者两份报告指向同一路径，命令将以非零状态退出。再次运行时请换一个新文件名。
 
-文本报告在汇总和专辑复核之后，依次列出可疑文件、未发现异常的文件、未参与来源判定的文件和遍历失败路径。每个文件都有处理状态。
+文本报告在汇总和专辑复核之后，依次列出DSP 可疑文件、未触发截止告警的文件、未参与来源判定的文件和遍历失败路径。每个文件都有处理状态。
 
 ```
-== 汇总 ==
+== DSP 与处理状态汇总 ==
   ✅ 无截止告警 (≥19 kHz)          2086
   ⚠️ 高频收窄 [16.8, 19) kHz     515
   🚩 高度可疑 (<16.8 kHz)        185
@@ -168,7 +215,7 @@ cargo run --release -- check ~/Music --report scan.txt --json scan.json
     转码迹象 0/0* (—, 排除 12)  疑似升频 1/2* (50.0%, 排除 10)  已知有损编码 0
   ...
 
-== 可疑文件清单（🚩/🔼 在前，各按截止频率升序） ==
+== DSP 可疑文件清单（🚩/🔼 在前，各按截止频率升序） ==
    12672 Hz  🚩  Some Artist - Album/03. track.flac  状态: ok  原因: -  有效帧数: 88200
    24598 Hz  🔼  Some Artist - Hi-Res Album/01. track.flac  状态: ok  原因: -  有效帧数: 288000
    17800 Hz  ⚠️  Other Artist - Album/05. track.flac  状态: ok  原因: -  有效帧数: 96000
@@ -186,7 +233,7 @@ cargo run --release -- check ~/Music --diagnostics --json details.json
 
 启用 `--diagnostics` 后，查看 `results[].diagnostics.lossy_history` 可了解截止形态、局部频谱纹理和
 持续空洞。独立的 `upsampling` 字段记录 22.05、24、48 kHz 附近的升频边缘。信号不足时返回 null 和原因。
-文本报告分别汇总两类线索，单曲判定保持不变。专辑转码迹象仅统计 `lossy_history.combined` 有明确结果的曲目。
+文本报告分别汇总两类线索，单曲判定保持不变。fast 模式的专辑转码迹象仅统计 `lossy_history.combined` 有明确结果的曲目。
 详见[时频特征对照](benchmark/time_frequency/README.md)和[离线 AAC、MP3 实验](benchmark/codecs/README.md)。
 
 ### 专辑复核
@@ -203,11 +250,11 @@ cargo run --release -- check ~/Music --diagnostics --json details.json
 - 采样率不超过 48 kHz 的有效 PCM 分别统计低截止 `low_cutoff`（suspect）和高频收窄 `narrowed`。
   在 suspect 曲目中，`same_cutoff` 统计截止频率跨度不超过 200 Hz 的最大一组，数量相同时优先取较低频段，
   `cutoff_range_hz` 给出上下界。`upsampled` 仅统计更高采样率的有效曲目。
-  `transcode` 只统计独立诊断给出结果的曲目，未启用诊断时可判定数为零。
+  `transcode` 在 fast 未启用诊断时可判定数为零。deep 和 forensic 只计入 `alert` 和 `no_signal`，弃判与跳过均排除。
 - 相近截止、转码迹象和疑似升频分别比较，取最优先的一项为专辑排序。优先显示有命中且可判定数至少为 3 首的线索，
   再按占比、命中数降序排列。并列时依次比较低截止数、收窄数和路径。同等条件下，8/10 相近截止排在 1/10 前面。
 
-### 处理状态与 JSON v2
+### 处理状态与 JSON v2 示例
 
 `check` 的单文件和批量模式都支持 `--json`、`--report`。单文件报告以文件所在目录为根目录。
 每个路径在 `summary` 中只计一次。只有 `status == "ok"` 的结果才有 `verdict` 和频谱指标，并可参与专辑排行。
@@ -231,6 +278,7 @@ AIFF 直接读取 COMM。缺少可靠长度时，提前到达文件末尾可能�
 ```json
 {
   "schema_version": 2,
+  "mode": "fast",
   "root": "/music",
   "scanned": 3,
   "summary": { "clean": 0, "narrowed": 0, "suspect": 1, "upsampled": 0, "known_lossy": 1, "inconclusive": 1, "partial": 0, "error": 0 },
@@ -262,6 +310,8 @@ jq -r 'select(.schema_version == 2) | .results[] | select(.status == "ok" and .v
 
 | 参数           | 默认值                  | 说明 |
 |----------------|-------------------------|------|
+| `--mode` | `fast` | 选择 fast、deep 或 forensic。 |
+| `--lossprint` | PATH 上的 `lossprint` | 用于 deep 或 forensic 的可信可执行文件。 |
 | `--peak-db`    | `65`                    | 默认检测器的峰值相对阈值（低于频谱峰值多少 dB）。已校准，一般仅调试时覆盖。 |
 | `--noise-floor`| 关                      | 改用旧的底噪检测法（配合 `--threshold`），保留用于对比。 |
 | `--threshold`  | `10.0`                  | 底噪倍数——仅在 `--noise-floor` 时生效。 |
