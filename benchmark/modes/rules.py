@@ -17,17 +17,17 @@ def decide(mode, score, coverage, signal, *, shape=None, sparsity=None, codec=No
     """The last seven modes are offline controls only."""
     if mode not in MODES:
         raise ValueError(f"Unknown rule {mode}")
-    if score is None or mode == "no_model":
+    if score is None or coverage is None or mode == "no_model":
         return None
     if type(score) not in (int, float) or not 0 <= score <= 1:
         raise ValueError("Invalid raw score")
-    if coverage is not None and (type(coverage) not in (int, float) or not 0 <= coverage <= 1):
+    if type(coverage) not in (int, float) or not 0 <= coverage <= 1:
         raise ValueError("Invalid coverage")
     if mode == "plus_codec" and codec is True:
         return True
     if score >= (DEEP if mode in ("deep", "no_margin") else HIGH):
         return True
-    if mode != "no_coverage" and (coverage is None or coverage < MIN_COVERAGE):
+    if mode != "no_coverage" and coverage < MIN_COVERAGE:
         return None
     if mode == "deep":
         return False

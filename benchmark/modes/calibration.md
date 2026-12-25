@@ -14,7 +14,7 @@ These are operational thresholds for a score, without probability calibration.
   a possible transcode. In that conflict or in the open (0.20, 0.60) band,
   abstain. #6 cannot promote a negative or a missing score to an alert.
   If #6 is unavailable, a covered low score can still stand alone.
-* A missing model score always causes abstention on eligible PCM in deep
+* A missing model score or sampling plan always causes abstention on eligible PCM in deep
   and forensic. A failure of the shared input checks skips history inference.
   Both the effective cutoff and #6 can reflect the same filtering operation.
   The rules never add them together. Upsampling is a separate question.
@@ -36,7 +36,10 @@ with 66.7% planned coverage and no positive score. The model's actual
 sampling is not reported by its CLI.
 
 The [rules](rules.py) freeze these choices before the combined replay.
-Individual methods and the #2 holdout have already been published. This
+A subsequent input validation fix rejects a missing sampling plan even
+for high scores. Every scored reference includes a plan, so the change
+leaves all reported measurements unchanged. Individual methods and the
+#2 holdout have already been published. This
 exercise cannot provide independent confirmation on fresh albums.
 For a default change, use the [original gates](../protocol.json) and
 check paired intervals, transformations and coverage as well as the
