@@ -14,11 +14,11 @@
 
 ## 原理
 
-工具先根据所选音轨的编码 ID 识别已知有损编码。对 PCM 和无损编码，工具用
-[symphonia](https://github.com/pdeljanov/Symphonia) 解码音频，对**整首歌**做分段
-加窗 FFT（[rustfft](https://github.com/ejmahler/RustFFT)，采用 Blackman-Harris 窗）、对功率谱取
-平均，再跑三个检测器。Blackman-Harris 窗的旁瓣极低（约 −92 dB），可避免低频能量泄漏上溢、掩盖有损
-截止断崖。
+工具先按所选音轨的编码 ID 识别已知有损编码。对 PCM 和无损编码，
+[Symphonia](https://github.com/pdeljanov/Symphonia) 将音频按块解码，各声道分别按 8,192 帧
+做 Blackman-Harris 加窗 FFT，再对全曲所有完整窗口的声道功率求平均。这样能保留两声道中相位相反的高频。
+不足一窗的样本留到下一块继续处理。文件末尾的残余样本只计入解码帧数，不参与频谱分析。
+详见[反相测试和内存实测](benchmark/stream/README.md)。
 
 **1. 高频截止（有损转码）。** 有损编码器在固定频率施加低通，留下一道**能量断崖**，其位置暴露原始码率：
 
@@ -31,10 +31,8 @@
 
 截止定义为"能量仍在频谱自身**峰值** ~65 dB 以内的最高频率"（**峰值相对**阈值）。
 
-**2. 采样率真伪（假 Hi-Res / 上采样）。** 对声称 Hi-Res（> 48 kHz）的文件，真品内容会明显延伸到
-CD 上限（~22 kHz）之上。若真实内容只到 ~22 kHz、且 **~26 kHz 以上一片空白**，那就是 CD/有损素材
-被上采样塞进 Hi-Res 容器——标记为 🔼 上采样。报告里的*高频延伸*指标（26 kHz 以上能量相对峰值的
-dB）让差距一目了然：真 Hi-Res 约在 −30 dB，上采样会跌到 −70 dB 以下。
+**2. 疑似升频。** 采样率高于 48 kHz 时，工具检查截止频率和 26 kHz 以上最强能量相对频谱峰值的差值。
+高频天然较弱的录音也可能触发告警，超声噪声则可能掩盖升频痕迹。仅凭这些测量无法确认有损转码或原生母带。
 
 **3. 频谱空洞（仅供参考）。** AAC/Vorbis 转码可能在截止以下留下凹陷（notch）。工具会检测并报告，
 但因其在真实音乐上易误报，**不影响判定**。
@@ -123,10 +121,10 @@ cargo run --release -- check "path/to/song.flac"
 估计高频截止: 20795 Hz (86.6% of Nyquist)
 频谱空洞: 无明显空洞
 
-判断: ✅ 高频延伸正常，像真无损
+判断: ✅ 未触发截止告警，无法据此确认音源
 ```
 
-声称 Hi-Res 但实为上采样的文件会多出一行 `高频延伸` 并给出 🔼 判定：
+下面的高采样率文件触发了高频延伸告警。
 
 ```
 文件: fake96.flac
@@ -138,7 +136,7 @@ cargo run --release -- check "path/to/song.flac"
 高频延伸(>26kHz): -114.3 dB (相对频谱峰值，越低代表高频越空)
 频谱空洞: 无明显空洞
 
-判断: 🔼 声称为 Hi-Res，但真实内容止于 ~CD 频段，疑似上采样/有损转制的假 Hi-Res
+判断: 🔼 高频延伸有限，疑似升频，无法据此推断有损转码
 ```
 
 **整库批量** —— 传一个目录即可递归、并行扫描，输出排好序的报告：
@@ -154,10 +152,10 @@ cargo run --release -- check ~/Music --report scan.txt --json scan.json
 
 ```
 == 汇总 ==
-  ✅ 像真无损 (≥19 kHz)          2086
+  ✅ 无截止告警 (≥19 kHz)          2086
   ⚠️ 高频收窄 [16.8, 19) kHz     515
   🚩 高度可疑 (<16.8 kHz)        185
-  🔼 假 Hi-Res (上采样)          12
+  🔼 疑似升频                   12
   已知有损编码  1
   证据不足  2
   解码不完整  1
@@ -176,6 +174,20 @@ cargo run --release -- check ~/Music --report scan.txt --json scan.json
    17800 Hz  ⚠️  Other Artist - Album/05. track.flac  状态: ok  原因: -  有效帧数: 96000
    ...
 ```
+
+### 可选诊断
+
+```sh
+cargo run --release -- check ~/Music --diagnostics --json details.json
+```
+
+双声道曲目分析成功后，JSON 的 `stereo.bands` 会给出各频段的声道相关性和 Mid/Side 功率占比。
+双单声道、能量过弱或声像严重偏向一侧时会给出跳过原因。单声道和多声道文件省略此字段。
+
+启用 `--diagnostics` 后，查看 `results[].diagnostics.lossy_history` 可了解截止形态、局部频谱纹理和
+持续空洞。独立的 `upsampling` 字段记录 22.05、24、48 kHz 附近的升频边缘。信号不足时返回 null 和原因。
+文本报告分别汇总两类线索，单曲判定保持不变。专辑转码迹象仅统计 `lossy_history.combined` 有明确结果的曲目。
+详见[时频特征对照](benchmark/time_frequency/README.md)和[离线 AAC、MP3 实验](benchmark/codecs/README.md)。
 
 ### 专辑复核
 
@@ -254,6 +266,7 @@ jq -r 'select(.schema_version == 2) | .results[] | select(.status == "ok" and .v
 | `--noise-floor`| 关                      | 改用旧的底噪检测法（配合 `--threshold`），保留用于对比。 |
 | `--threshold`  | `10.0`                  | 底噪倍数——仅在 `--noise-floor` 时生效。 |
 | `--report`     | stdout                  | 把文本报告写到此文件。 |
+| `--diagnostics` | 关闭 | 分别报告实验性的有损历史与升频线索。 |
 | `--json`       | —                       | 额外把 JSON 报告写到此文件。 |
 | `--ext`        | `flac,wav,m4a,aif,aiff,caf,alac` | 目录扫描的扩展名过滤条件。按音轨识别编码。DSD 请用 `check-dsd`。 |
 | `--jobs`       | CPU 核数                | 并行线程数。 |
@@ -267,13 +280,12 @@ jq -r 'select(.schema_version == 2) | .results[] | select(.status == "ok" and .v
 
 | 截止频率           | 判断 |
 |--------------------|------|
-| `≥ 19 kHz`         | ✅ 高频延伸正常，像真无损 |
+| `≥ 19 kHz`         | ✅ 未触发截止告警，无法据此确认音源 |
 | `[16.8, 19) kHz`    | ⚠️ 高频收窄，可能是高码率有损转码，建议人工复核 |
 | `< 16.8 kHz`       | 🚩 明显断崖，高度疑似假无损 |
 
-对 **Hi-Res**（> 48 kHz）的文件，问题变成"真实内容是否真的延伸过了 CD 上限"。当真实内容止于
-~28 kHz 以下，**或** 26 kHz 以上一片空白（高频延伸 ≪ −70 dB），即判为 🔼 **上采样**；否则通过为
-✅。这正好揪出把 CD 或有损素材上采样塞进 Hi-Res 容器的文件——单凭绝对 Hz 截止会把它们放过。
+当采样率高于 48 kHz 时，截止频率低于 28 kHz 或高频延伸低于 −70 dB 就会触发
+🔼 **疑似升频**，否则为 ✅ 未触发截止告警。
 
 ### 校准
 

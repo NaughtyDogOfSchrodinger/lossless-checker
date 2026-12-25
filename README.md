@@ -16,12 +16,11 @@ whole library for a ranked report of the suspects.
 ## How it works
 
 The selected track’s codec ID identifies already lossy audio. For PCM and lossless codecs,
-the tool decodes the audio (via
-[symphonia](https://github.com/pdeljanov/Symphonia)), runs a
-Blackman-Harris-windowed FFT ([rustfft](https://github.com/ejmahler/RustFFT)) across the
-**whole track**, averages the power spectrum, and runs three detectors over it. The
-Blackman-Harris window's low sidelobes (~−92 dB) keep low-band energy from leaking up and
-masking the lossy cutoff cliff.
+[Symphonia](https://github.com/pdeljanov/Symphonia) streams samples to an 8,192-frame
+Blackman-Harris FFT per channel. The detector averages channel powers across
+complete windows over the whole track. Opposite-phase highs survive. A partial
+window carries between packets and is discarded at EOF. Its frames still count
+toward the decoded length. See the [phase tests and memory measurements](benchmark/stream/README.md).
 
 **1. High-frequency cutoff (lossy transcode).** A lossy codec low-passes at a fixed frequency,
 leaving an **energy cliff** whose location betrays the original bitrate:
@@ -36,12 +35,10 @@ leaving an **energy cliff** whose location betrays the original bitrate:
 The cutoff is the highest frequency whose energy still stays within ~65 dB of the track's own
 spectral **peak** (a **peak-relative** threshold).
 
-**2. Sample-rate authenticity (fake Hi-Res / upsampling).** For a declared Hi-Res file (> 48 kHz),
-genuine content extends well past the CD wall (~22 kHz). When the real content instead stops near
-22 kHz with an **empty band above ~26 kHz**, the file is CD/lossy material upsampled into a Hi-Res
-container — flagged 🔼 Upsampled. The reported *HF extension* metric (dB of energy above 26 kHz,
-relative to the peak) makes the gap obvious: genuine Hi-Res sits around −30 dB, an upsample sinks
-below −70 dB.
+**2. Possible upsampling.** Above 48 kHz the checker measures the cutoff and
+the strongest energy above 26 kHz relative to the peak. A naturally quiet
+high band can trigger the alert. Ultrasonic noise can hide an upsampled source.
+These observations alone cannot establish a lossy encode or a native master.
 
 **3. Spectral holes (informational).** AAC/Vorbis transcodes can leave notches below the cutoff.
 These are detected and reported, but — being false-positive-prone on real music — they **never
@@ -131,11 +128,10 @@ Nyquist frequency: 24000 Hz
 Estimated HF cutoff: 20795 Hz (86.6% of Nyquist)
 Spectral holes: none significant
 
-Verdict: ✅ High frequencies extend naturally — looks like genuine lossless
+Verdict: ✅ No cutoff alert. Source provenance remains unknown.
 ```
 
-A declared Hi-Res file that is really upsampled shows an extra `HF extension` line and the
-🔼 verdict:
+This high-rate file triggers the extension check.
 
 ```
 File: fake96.flac
@@ -147,7 +143,7 @@ Estimated HF cutoff: 24598 Hz (51.2% of Nyquist)
 HF extension (>26kHz): -114.3 dB (relative to spectral peak, lower = emptier highs)
 Spectral holes: none significant
 
-Verdict: 🔼 Declared as Hi-Res, but real content stops at the ~CD band — likely upsampled / lossy-sourced fake Hi-Res
+Verdict: 🔼 Limited high-frequency extension suggests possible upsampling. Lossy history remains unknown.
 ```
 
 **Whole library** — pass a directory to scan it recursively, in parallel, and emit a ranked report:
@@ -165,10 +161,10 @@ excluded files and traversal errors. Each file has a processing status.
 
 ```
 == Summary ==
-  ✅ Likely lossless (≥19 kHz)      2086
+  ✅ No cutoff alert (≥19 kHz)      2086
   ⚠️ Narrowed HF [16.8, 19) kHz     515
   🚩 Highly suspect (<16.8 kHz)     185
-  🔼 Fake Hi-Res (upsampled)        12
+  🔼 Possible upsampling            12
   Known lossy codec  1
   Inconclusive  2
   Partial decode  1
@@ -187,6 +183,24 @@ Matches/eligible (share, excluded)  * Eligible tracks below 3
    17800 Hz  ⚠️  Other Artist - Album/05. track.flac  Status: ok  Reason: -  Valid frames: 96000
    ...
 ```
+
+### Optional diagnostics
+
+```sh
+cargo run --release -- check ~/Music --diagnostics --json details.json --lang en
+```
+
+Each successful stereo track includes `stereo.bands` in JSON with correlation and
+Mid/Side power shares. A reason explains missing values for dual mono, weak
+bands and strong panning. Mono and multichannel tracks omit this field.
+
+With `--diagnostics`, read `results[].diagnostics.lossy_history` for cutoff shape,
+local texture and persistent holes. The separate `upsampling` section reports
+edges near 22.05, 24 and 48 kHz. A null decision includes a skip reason.
+The text report summarizes both signals. Neither changes the track verdict.
+Only a decided `lossy_history.combined` counts toward album transcode evidence.
+See the [feature comparison](benchmark/time_frequency/README.md) and the separate
+[offline AAC and MP3 experiment](benchmark/codecs/README.md).
 
 ### Album review
 
@@ -278,6 +292,7 @@ jq -r 'select(.schema_version == 2) | .results[] | select(.status == "ok" and .v
 | `--noise-floor`| off                     | Use the legacy noise-floor detector (with `--threshold`) instead of peak-relative. Kept for comparison. |
 | `--threshold`  | `10.0`                  | Noise-floor multiplier — only used with `--noise-floor`. |
 | `--report`     | stdout                  | Write the text report to this file. |
+| `--diagnostics` | off | Include experimental compression history and resampling signals. |
 | `--json`       | —                       | Also write a JSON report to this file. |
 | `--ext`        | `flac,wav,m4a,aif,aiff,caf,alac` | Directory scan filter. The selected audio track identifies the codec. Use `check-dsd` for DSD. |
 | `--jobs`       | CPU cores               | Number of parallel worker threads. |
@@ -292,15 +307,12 @@ also stops at ~21–22 kHz — only ~88% of their 24 kHz Nyquist).
 
 | Cutoff           | Verdict |
 |------------------|---------|
-| `≥ 19 kHz`       | ✅ Looks like real lossless |
+| `≥ 19 kHz`       | ✅ No cutoff alert |
 | `[16.8, 19) kHz`  | ⚠️ Narrowed — possible high-bitrate transcode, check manually |
 | `< 16.8 kHz`     | 🚩 Clear cliff — highly suspect fake lossless |
 
-For **Hi-Res** files (> 48 kHz) the question is instead *"does real content actually reach past the
-CD wall?"*. A file is 🔼 **Upsampled** when its real content stops below ~28 kHz **or** the band
-above 26 kHz is empty (HF extension ≪ −70 dB); otherwise it passes as ✅ Clean. This catches CD or
-lossy material upsampled into a Hi-Res container, which the absolute-Hz cutoff alone would wave
-through.
+Above 48 kHz a cutoff below 28 kHz or an extension below −70 dB
+triggers 🔼 **Possible upsampling**. Otherwise the file is marked ✅ Clean.
 
 ### Calibration
 

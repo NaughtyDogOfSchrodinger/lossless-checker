@@ -203,4 +203,3 @@ def extract(pcm, rate):
     traces = {f"{hop}_{window}": aac(pcm, rate, hop, window == "kbd")
               for hop in (1024, 128) for window in ("kbd", "sine")}
     return dict(aac=traces, mp3=mp3(pcm, rate))
-
