@@ -254,6 +254,12 @@ fn same_source_m4a_and_corrupt_frames() {
     fs::write(f.file("bad-checksum.flac"), damaged).unwrap();
     let data = f.assert_parity(&["broken.m4a", "bad-checksum.flac"]);
     assert_eq!(data["summary"]["known_lossy"], 2);
+    let loose = &data["albums"][0];
+    assert!(loose["path"].is_null());
+    assert_eq!(loose["known_lossy"], 2);
+    assert_eq!(loose["low_cutoff"]["eligible"], 4);
+    assert_eq!(loose["low_cutoff"]["excluded"], 4);
+    assert_eq!(loose["transcode"]["matched"], 0);
     assert_eq!(data["summary"]["clean"], 4);
     for path in ["lossy.m4a", "renamed.wav"] {
         assert_eq!(row(&data, path)["status"], "known_lossy");

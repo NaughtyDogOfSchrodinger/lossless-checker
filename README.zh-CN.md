@@ -150,7 +150,7 @@ cargo run --release -- check ~/Music --report scan.txt --json scan.json
 `--report`、`--json` 和 `export-spectrum` 的 CSV 输出都要使用**互不相同的新路径**。
 如果目标文件或链接已存在，或者两份报告指向同一路径，命令将以非零状态退出。再次运行时请换一个新文件名。
 
-文本报告按 🚩/🔼 数量为专辑排序，依次列出可疑文件、未发现异常的文件、未参与来源判定的文件和遍历失败路径。每个文件都有处理状态。
+文本报告在汇总和专辑复核之后，依次列出可疑文件、未发现异常的文件、未参与来源判定的文件和遍历失败路径。每个文件都有处理状态。
 
 ```
 == 汇总 ==
@@ -163,8 +163,11 @@ cargo run --release -- check ~/Music --report scan.txt --json scan.json
   解码不完整  1
   解码失败  0
 
-== 按专辑排行（🚩/🔼 数量降序） ==
-  🚩/🔼 15  ⚠️  0  Some Artist - Debut Album (2006)
+== 专辑复核 ==
+命中/可判定（占比，排除数）  * 可判定曲目少于 3
+  Artist/Debut Album  (总计 12)
+    相近截止 15960–16110 Hz 8/10 (80.0%, 排除 2)  低截止 8/10 (80.0%, 排除 2)  高频收窄 1/10 (10.0%, 排除 2)
+    转码迹象 0/0* (—, 排除 12)  疑似升频 1/2* (50.0%, 排除 10)  已知有损编码 0
   ...
 
 == 可疑文件清单（🚩/🔼 在前，各按截止频率升序） ==
@@ -173,6 +176,24 @@ cargo run --release -- check ~/Music --report scan.txt --json scan.json
    17800 Hz  ⚠️  Other Artist - Album/05. track.flac  状态: ok  原因: -  有效帧数: 96000
    ...
 ```
+
+### 专辑复核
+
+目录扫描的文本报告与 JSON 的 `albums` 数组按同一顺序列出专辑。每项包含路径 `path` 和文件总数 `total`。
+单个 PCM 文件的 `albums` 为空数组。专辑排序仅用于安排复核，不改变单曲判定。
+
+- 以文件所在目录相对扫描根目录的完整路径区分专辑，`Artist/A`、`Artist/B` 和 `Other/A` 各自独立。
+  最后一层目录若为 CD、Disc 或 Disk 加正整数，则归入上一级。忽略大小写，允许空格和前导零。
+  例如 `A/CD1` 和 `A/Disc 02` 都归入 `A`。根目录下的多碟合为 `.`，直属散曲归入 `path: null`，列在末尾且不参与排名。
+- 各类线索分别列出命中数 `matched`、可判定数 `eligible`、排除数 `excluded`（总数减去可判定数）和占比 `ratio`。
+  可判定数为零时占比为 null。少于 3 首时标记 `limited: true`，文本中用星号提示。
+  解码不完整、处理失败、证据不足和已知有损编码都排除在分母之外。当前有损编码另外计入 `known_lossy`。
+- 采样率不超过 48 kHz 的有效 PCM 分别统计低截止 `low_cutoff`（suspect）和高频收窄 `narrowed`。
+  在 suspect 曲目中，`same_cutoff` 统计截止频率跨度不超过 200 Hz 的最大一组，数量相同时优先取较低频段，
+  `cutoff_range_hz` 给出上下界。`upsampled` 仅统计更高采样率的有效曲目。
+  `transcode` 只统计独立诊断给出结果的曲目，未启用诊断时可判定数为零。
+- 相近截止、转码迹象和疑似升频分别比较，取最优先的一项为专辑排序。优先显示有命中且可判定数至少为 3 首的线索，
+  再按占比、命中数降序排列。并列时依次比较低截止数、收窄数和路径。同等条件下，8/10 相近截止排在 1/10 前面。
 
 ### 处理状态与 JSON v2
 
@@ -201,6 +222,17 @@ AIFF 直接读取 COMM。缺少可靠长度时，提前到达文件末尾可能�
   "root": "/music",
   "scanned": 3,
   "summary": { "clean": 0, "narrowed": 0, "suspect": 1, "upsampled": 0, "known_lossy": 1, "inconclusive": 1, "partial": 0, "error": 0 },
+  "albums": [{
+    "path": null,
+    "total": 3,
+    "known_lossy": 1,
+    "low_cutoff": { "matched": 1, "eligible": 1, "excluded": 2, "ratio": 1.0, "limited": true },
+    "same_cutoff": { "matched": 1, "eligible": 1, "excluded": 2, "ratio": 1.0, "limited": true },
+    "cutoff_range_hz": [12672, 12672],
+    "narrowed": { "matched": 0, "eligible": 1, "excluded": 2, "ratio": 0.0, "limited": true },
+    "transcode": { "matched": 0, "eligible": 0, "excluded": 3, "ratio": null, "limited": true },
+    "upsampled": { "matched": 0, "eligible": 0, "excluded": 3, "ratio": null, "limited": true }
+  }],
   "results": [
     { "path": "track.flac", "status": "ok", "reason": null, "format_label": "FLAC", "sample_rate": 44100, "valid_frames": 88200, "expected_frames": 88200, "cutoff_hz": 12672.0, "ratio": 0.5747, "holes": 0, "verdict": "suspect" },
     { "path": "short.wav", "status": "inconclusive", "reason": "too_short", "format_label": "PCM_S16LE", "sample_rate": 44100, "valid_frames": 4096, "expected_frames": 4096 },
@@ -260,7 +292,11 @@ DSD（`.dsf`/`.dff`）独立成子命令——对 DSD 要问的不是"是否有�
 
 ```bash
 cargo run --release -- check-dsd ~/DSD --album-summary
+cargo run --release -- check-dsd ~/DSD --album-summary --format json
 ```
+
+`--album-summary` 在文本和 JSON 中使用相同的专辑分组与排序规则。多个输入以共同的上级目录为复核根目录，
+文件路径为绝对路径。DSD 单独汇总 `dsd_suspicious`，只将 Pass 和 Suspicious 纳入分母，排除不支持和解析失败的文件。
 
 `check-dsd` **零系统依赖**。它自己解析 `.dsf`/`.dff` 容器，取出原始 1-bit 流，直接计算其全频段功率谱
 （到 DSD 奈奎斯特，DSD64 约 1.41 MHz）。这暴露了转制者难以低成本伪造的物理指纹：**噪声整形**
@@ -326,7 +362,7 @@ gnuplot/matplotlib/Excel 即可：真 DSD 有基带、然后 50 kHz 以上陡峭
 完整的注意事项：
 
 - **误报：** 古典、原声、人声、氛围、老录音本身高频能量就少，可能落到 ⚠️ 甚至 🚩；间奏
-  (interlude)、skit、纯钢琴曲尤其常见。请把**整张专辑**的规律当作真正的信号，而非孤立单曲。
+  (interlude)、skit、纯钢琴曲尤其常见。可结合整张专辑的规律安排人工复核。
 - **漏报——高码率/透明编码是盲区。** 回转测试显示 128k 假无损能稳定揪出（~16.5 kHz），但截止断崖
   这套启发式只对施加「低且硬」低通的编码器有效，对下面这些无能为力：
   - **320k MP3**——截止在 ~20 kHz，和大量真无损的自然滚降重叠。

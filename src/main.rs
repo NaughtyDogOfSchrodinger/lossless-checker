@@ -17,6 +17,7 @@
 //   `check-dsd` — native DSD authenticity check: parses .dsf/.dff itself, measures the noise-shaping
 //                 spectrum of the raw 1-bit stream (no ffmpeg). See `mod dsd`.
 
+mod album;
 mod check;
 mod decode;
 mod diagnostics;
@@ -141,7 +142,7 @@ struct CheckDsdArgs {
     #[arg(long, value_enum, default_value = "text")]
     format: OutputFormat,
 
-    /// Also print a per-album aggregation
+    /// Include per-album evidence in text or JSON output
     #[arg(long)]
     album_summary: bool,
 
@@ -348,18 +349,19 @@ fn write_reports(
     let json_file = cli.json.as_deref().map(|p| outputs.reserve(p)).transpose()?;
 
     let lang = cli.lang;
+    let albums = if single { Vec::new() } else { album::pcm(&cli.path, outcomes) };
     let (root, text) = if single {
         let parent = cli.path.parent().filter(|p| !p.as_os_str().is_empty());
         (parent.unwrap_or(Path::new(".")), build_single_report(&outcomes[0], lang))
     } else {
-        (cli.path.as_path(), build_text_report(&cli.path, outcomes, traversal, lang))
+        (cli.path.as_path(), build_text_report(&cli.path, outcomes, traversal, &albums, lang))
     };
     if let Some(mut file) = text_file {
         file.write_all(text.as_bytes())?;
     }
     if let Some(file) = json_file {
         let mut writer = io::BufWriter::new(file);
-        serde_json::to_writer_pretty(&mut writer, &build_json(root, outcomes, traversal))?;
+        serde_json::to_writer_pretty(&mut writer, &build_json(root, outcomes, traversal, &albums))?;
         writer.flush()?;
     }
     outputs.commit();

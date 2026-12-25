@@ -160,8 +160,8 @@ Use **distinct, new paths** for `--report`, `--json` and `export-spectrum` CSV f
 An existing file or link, or two reports targeting the same path, causes a nonzero exit.
 Choose a fresh name for each run.
 
-The text report ranks albums by 🚩/🔼 count. It lists flagged tracks first, followed by
-clean tracks, excluded files and traversal errors. Each file has a processing status.
+After the summary and album review, the text report lists flagged tracks, clean tracks,
+excluded files and traversal errors. Each file has a processing status.
 
 ```
 == Summary ==
@@ -174,8 +174,11 @@ clean tracks, excluded files and traversal errors. Each file has a processing st
   Partial decode  1
   Decode failed  0
 
-== Albums ranked (by 🚩/🔼 count, descending) ==
-  🚩/🔼 15  ⚠️  0  Some Artist - Debut Album (2006)
+== Album review ==
+Matches/eligible (share, excluded)  * Eligible tracks below 3
+  Artist/Debut Album  (total 12)
+    Similar cutoffs 15960–16110 Hz 8/10 (80.0%, excluded 2)  Low cutoff 8/10 (80.0%, excluded 2)  Narrowed 1/10 (10.0%, excluded 2)
+    Transcode evidence 0/0* (—, excluded 12)  Upsampled 1/2* (50.0%, excluded 10)  Known lossy codec 0
   ...
 
 == Flagged files (🚩/🔼 first, each by cutoff ascending) ==
@@ -184,6 +187,34 @@ clean tracks, excluded files and traversal errors. Each file has a processing st
    17800 Hz  ⚠️  Other Artist - Album/05. track.flac  Status: ok  Reason: -  Valid frames: 96000
    ...
 ```
+
+### Album review
+
+Directory scans show the same album order in text and the JSON `albums` array.
+Each album has a `path` and a `total`. A single-file PCM check returns `albums: []`.
+The review only affects which albums appear first. Every track keeps its individual verdict.
+
+- The full parent path relative to the scan root identifies an album. This keeps
+  `Artist/A`, `Artist/B` and `Other/A` separate. A final folder named CD, Disc or
+  Disk followed by a positive number folds into its parent, ignoring case and
+  allowing spaces and leading zeros. For example, `A/CD1` and `A/Disc 02` both become `A`.
+  Root-level discs form the album `.`. Files directly under the root appear last
+  as unranked loose tracks with `path: null`.
+- Each signal reports `matched`, `eligible`, `excluded` (total minus eligible) and
+  `ratio` (matched divided by eligible, null for zero eligible). A star marks
+  `limited: true` when fewer than three tracks qualify. Partial, failed,
+  inconclusive and directly lossy tracks contribute to no denominator.
+  `known_lossy` counts directly identified lossy codecs separately.
+- For eligible PCM up to 48 kHz, `low_cutoff` counts suspect tracks,
+  `narrowed` counts the weaker tier and `same_cutoff` counts the largest group
+  of suspect cutoffs spanning at most 200 Hz. The lower range wins ties.
+  `cutoff_range_hz` reports its endpoints. `upsampled` uses only eligible
+  higher-rate tracks. `transcode` requires an independent diagnostic result.
+  With diagnostics off, its eligible count is zero.
+- Ranking uses the strongest of the similar-cutoff, transcode and upsampling
+  signals. Hits with at least three eligible tracks take precedence, then higher
+  share, then more matches. Low-cutoff and narrowed counts break ties, followed
+  by path. For example, 8/10 similar cutoffs ranks ahead of 1/10.
 
 ### Processing status and JSON v2
 
@@ -215,6 +246,17 @@ The example selects strong PCM transcode alerts.
   "root": "/music",
   "scanned": 3,
   "summary": { "clean": 0, "narrowed": 0, "suspect": 1, "upsampled": 0, "known_lossy": 1, "inconclusive": 1, "partial": 0, "error": 0 },
+  "albums": [{
+    "path": null,
+    "total": 3,
+    "known_lossy": 1,
+    "low_cutoff": { "matched": 1, "eligible": 1, "excluded": 2, "ratio": 1.0, "limited": true },
+    "same_cutoff": { "matched": 1, "eligible": 1, "excluded": 2, "ratio": 1.0, "limited": true },
+    "cutoff_range_hz": [12672, 12672],
+    "narrowed": { "matched": 0, "eligible": 1, "excluded": 2, "ratio": 0.0, "limited": true },
+    "transcode": { "matched": 0, "eligible": 0, "excluded": 3, "ratio": null, "limited": true },
+    "upsampled": { "matched": 0, "eligible": 0, "excluded": 3, "ratio": null, "limited": true }
+  }],
   "results": [
     { "path": "track.flac", "status": "ok", "reason": null, "format_label": "FLAC", "sample_rate": 44100, "valid_frames": 88200, "expected_frames": 88200, "cutoff_hz": 12672.0, "ratio": 0.5747, "holes": 0, "verdict": "suspect" },
     { "path": "short.wav", "status": "inconclusive", "reason": "too_short", "format_label": "PCM_S16LE", "sample_rate": 44100, "valid_frames": 4096, "expected_frames": 4096 },
@@ -279,7 +321,13 @@ DSD (`.dsf`/`.dff`) has its own subcommand — the question for DSD isn't "lossy
 
 ```bash
 cargo run --release -- check-dsd ~/DSD --album-summary --lang en
+cargo run --release -- check-dsd ~/DSD --album-summary --format json
 ```
+
+`--album-summary` uses the same folder and ranking rules in both formats.
+For multiple inputs, the common ancestor is the review root and file paths
+are absolute. The separate `dsd_suspicious` count uses only Pass and Suspicious
+tracks. Unsupported inputs and parse errors are excluded.
 
 `check-dsd` needs **no system dependencies**. It parses the `.dsf`/`.dff` container itself, pulls
 the raw 1-bit stream, and measures its full-band power spectrum up to the DSD Nyquist (~1.41 MHz for
@@ -358,7 +406,7 @@ The full set of caveats:
 
 - **False positives:** classical, acoustic, vocal, ambient, and old recordings naturally have
   little high-frequency energy and may show up as ⚠️ or 🚩. Interludes, skits, and solo-piano
-  tracks routinely do. Treat **album-wide** patterns as the real signal, not isolated tracks.
+  tracks routinely do. Use album-wide patterns to prioritize manual review.
 - **False negatives — high-bitrate and transparent codecs are the blind spot.** Round-trip tests
   show 128k fakes are caught reliably (~16.5 kHz), but the cliff heuristic only works against codecs
   that apply a low, hard lowpass. It cannot see:

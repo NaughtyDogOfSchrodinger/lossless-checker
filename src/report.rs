@@ -1,11 +1,11 @@
 //! Report aggregation: human-readable text report and machine-readable JSON.
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
 use serde::Serialize;
 
+use crate::album::{self, Album};
 use crate::check::{Outcome, State};
 use crate::decode::TrackInfo;
 use crate::i18n::Lang;
@@ -21,20 +21,6 @@ impl TraversalError {
     pub fn new(root: &Path, path: &Path, error: std::io::Error) -> Self {
         let path = if root == path { ".".into() } else { rel_display(root, path) };
         Self { path, error: error.to_string() }
-    }
-}
-
-/// First path component below `root` — the "album" bucket for aggregation. Files directly
-/// under root are grouped under a placeholder. Shared with the DSD checker's per-album
-/// aggregation (`crate::dsd`).
-pub(crate) fn album_of(root: &Path, path: &Path, lang: Lang) -> String {
-    let rel = path.strip_prefix(root).unwrap_or(path);
-    let comps: Vec<_> = rel.components().collect();
-    if comps.len() > 1 {
-        comps[0].as_os_str().to_string_lossy().into_owned()
-    } else {
-        lang.pick("(根目录直属文件)", "(files directly under root)")
-            .to_string()
     }
 }
 
@@ -151,22 +137,15 @@ pub fn build_text_report(
     root: &Path,
     outcomes: &[Outcome],
     traversal: &[TraversalError],
+    albums: &[Album],
     lang: Lang,
 ) -> String {
     let Summary { clean, narrowed, suspect, upsampled, known_lossy, inconclusive, partial, error } = summarize(outcomes);
     let mut flagged = Vec::new();
-    // album -> [bad_count (suspect + upsampled), narrowed_count]
-    let mut albums: HashMap<String, [usize; 2]> = HashMap::new();
-
     for o in outcomes {
         if let State::Ok { verdict, features, .. } = &o.state {
             if *verdict != Verdict::Clean {
                 flagged.push((features.cutoff_hz, *verdict, o));
-                let slot = albums.entry(album_of(root, &o.path, lang)).or_default();
-                match verdict {
-                    Verdict::Narrowed => slot[1] += 1,
-                    _ => slot[0] += 1,
-                }
             }
         }
     }
@@ -178,9 +157,6 @@ pub fn build_text_report(
             .cmp(&rank(b.1))
             .then(a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
     });
-
-    let mut album_rank: Vec<(&String, &[usize; 2])> = albums.iter().collect();
-    album_rank.sort_by(|a, b| b.1[0].cmp(&a.1[0]).then(b.1[1].cmp(&a.1[1])).then(a.0.cmp(b.0)));
 
     let mut s = String::new();
     let _ = writeln!(s, "{}", lang.pick("假无损批量扫描报告", "Fake-lossless batch scan report"));
@@ -204,32 +180,11 @@ pub fn build_text_report(
     let _ = writeln!(s, "  {}  {inconclusive}", lang.pick("证据不足", "Inconclusive"));
     let _ = writeln!(s, "  {}  {partial}", lang.pick("解码不完整", "Partial decode"));
     let _ = writeln!(s, "  {}  {error}", lang.pick("解码失败", "Decode failed"));
-    let _ = writeln!(s);
-    let _ = writeln!(
-        s,
-        "{}",
-        lang.pick(
-            "启发式判断：古典/人声/老录音/间奏(interlude)/skit 本身高频就少，可能误报；",
-            "Heuristic: classical/vocal/old recordings/interludes/skits naturally have little HF and may false-positive;"
-        )
-    );
-    let _ = writeln!(
-        s,
-        "{}",
-        lang.pick(
-            "整张专辑同档位低截止＝来源八成有损，这是最强信号。可疑文件请用 Spek 复核。",
-            "a whole album sharing the same low cutoff is the strongest signal of a lossy source. Verify suspects with Spek."
-        )
-    );
-
-    let _ = writeln!(s);
-    let _ = writeln!(s, "== {} ==", lang.pick("按专辑排行（🚩/🔼 数量降序）", "Albums ranked (by 🚩/🔼 count, descending)"));
-    if album_rank.iter().all(|(_, c)| c[0] == 0) {
-        let _ = writeln!(s, "  {}", lang.pick("（无 🚩/🔼 文件）", "(no 🚩/🔼 files)"));
-    }
-    for (name, c) in album_rank.iter().filter(|(_, c)| c[0] > 0) {
-        let _ = writeln!(s, "  🚩/🔼{:>3}  ⚠️{:>3}  {}", c[0], c[1], name);
-    }
+    let _ = writeln!(s, "{}", lang.pick(
+        "古典、人声和老录音的高频可能偏弱。相近截止仅用于安排复核，不改变单曲结论。",
+        "Classical, vocal and old recordings can have weak highs. Similar cutoffs guide review without changing track verdicts."
+    ));
+    album::write_text(&mut s, albums, lang);
 
     let _ = writeln!(s);
     let _ = writeln!(s, "== {} ==", lang.pick("可疑文件清单（🚩/🔼 在前，各按截止频率升序）", "Flagged files (🚩/🔼 first, each by cutoff ascending)"));
@@ -331,6 +286,7 @@ pub struct ReportJson<'a> {
     root: String,
     scanned: usize,
     summary: Summary,
+    albums: &'a [Album],
     results: Vec<ResultJson<'a>>,
     traversal_errors: &'a [TraversalError],
 }
@@ -339,6 +295,7 @@ pub fn build_json<'a>(
     root: &Path,
     outcomes: &'a [Outcome],
     traversal: &'a [TraversalError],
+    albums: &'a [Album],
 ) -> ReportJson<'a> {
     let results = outcomes.iter().map(|o| {
         let analysis = match &o.state {
@@ -367,6 +324,7 @@ pub fn build_json<'a>(
         root: root.to_string_lossy().into_owned(),
         scanned: outcomes.len(),
         summary: summarize(outcomes),
+        albums,
         results,
         traversal_errors: traversal,
     }
