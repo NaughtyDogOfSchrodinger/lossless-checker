@@ -62,7 +62,7 @@ jobs:
           else
             if [[ "$RUNNER_OS" == macOS ]]; then
               arch="${TARGET%%-*}"
-              lipo -verify_arch "${arch/aarch64/arm64}" "target/$TARGET/release/lossless-checker"
+              lipo "target/$TARGET/release/lossless-checker" -verify_arch "${arch/aarch64/arm64}"
             fi
             cp "target/$TARGET/release/lossless-checker" "$dir/"
             tar czf "$dir.tar.gz" "$dir"
