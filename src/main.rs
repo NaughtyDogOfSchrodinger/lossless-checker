@@ -71,6 +71,10 @@ struct CheckArgs {
     #[arg(long, default_value_t = 65.0)]
     peak_db: f64,
 
+    /// Report experimental window texture and resampling edges without changing the verdict.
+    #[arg(long)]
+    diagnostics: bool,
+
     /// Use the legacy noise-floor detection method (with --threshold) instead of peak-relative.
     #[arg(long)]
     noise_floor: bool,
@@ -281,7 +285,7 @@ fn opts(cli: &CheckArgs) -> SpectrumOpts {
     SpectrumOpts {
         peak_db: if cli.noise_floor { None } else { Some(cli.peak_db) },
         threshold_mult: cli.threshold,
-        diagnostics: false,
+        diagnostics: cli.diagnostics,
     }
 }
 

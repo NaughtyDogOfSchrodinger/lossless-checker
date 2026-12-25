@@ -57,6 +57,21 @@ fn status_line(o: &Outcome, lang: Lang) -> String {
     if let Some(detail) = o.state.error() {
         let _ = write!(line, "  {detail}");
     }
+    if let State::Ok { features, .. } = &o.state {
+        if let Some(d) = &features.diagnostics {
+            let label = |value: Option<bool>, reason: Option<&'static str>| match value {
+                Some(true) => lang.pick("有线索", "signal"),
+                Some(false) => lang.pick("未发现", "no signal"),
+                None => reason.unwrap_or("unavailable"),
+            };
+            let h = &d.lossy_history;
+            let u = &d.upsampling;
+            let _ = write!(line, "  {} ({}): {}  {}: {}",
+                lang.pick("有损历史诊断", "Lossy history diagnostic"), h.valid,
+                label(h.combined, h.reason), lang.pick("升频边缘", "Resampling edge"),
+                label(u.candidate, u.reason));
+        }
+    }
     line
 }
 
@@ -292,6 +307,8 @@ struct AnalysisJson<'a> {
     holes: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     stereo: Option<&'a crate::spectrum::StereoFeatures>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnostics: Option<&'a crate::diagnostics::DiagnosticReport>,
     verdict: Verdict,
 }
 
@@ -331,6 +348,7 @@ pub fn build_json<'a>(
                 hires_ext_db: features.hires_ext_db.map(|db| (db * 10.0).round() / 10.0),
                 holes: features.holes.len(),
                 stereo: features.stereo.as_ref(),
+                diagnostics: features.diagnostics.as_ref(),
                 verdict: *verdict,
             }),
             _ => None,

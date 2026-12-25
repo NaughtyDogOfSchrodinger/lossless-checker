@@ -15,7 +15,7 @@ from pathlib import Path
 from common import PROTOCOL, digest, read_rows, save_rows
 
 
-def scan(binary, root, rows):
+def scan(binary, root, rows, *, diagnostics=False):
     audio = root / "audio"
     expected = {row["path"] for row in rows}
     paths = {p.relative_to(root).as_posix() for p in audio.iterdir()}
@@ -32,6 +32,8 @@ def scan(binary, root, rows):
         cmd = [binary, "check-dsd" if dsd else "check", audio,
                "--jobs", str(PROTOCOL["jobs"]), "--lang", "en"]
         cmd.extend(["--format", "json"] if dsd else ["--json", dest])
+        if diagnostics and not dsd:
+            cmd.append("--diagnostics")
         output = dest.open("xb") if dsd else nullcontext(subprocess.DEVNULL)
         start = time.monotonic()
         with output as out, subprocess.Popen(cmd, stdout=out) as proc:
